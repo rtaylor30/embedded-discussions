@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Discussion attachment checks</title>
+<div id="host" style="height:550px"></div>
+<output id="result">Checking…</output>
+<script type="module">
+import {createDiscussions} from "../dist/embedded-discussions.mjs";
+const output=document.getElementById("result");
+const app=createDiscussions().mount(document.getElementById("host"));
+const find=s=>document.querySelector(s);
+function check(condition,message) { if (!condition) throw new Error(message); }
+try {
+  const field=find(".ed-composer > textarea"), transfer=new DataTransfer();
+  const image=await new Promise(resolve=>document.createElement("canvas").toBlob(resolve));
+  transfer.items.add(new File([image],"example.png",{type:"image/png"}));
+  transfer.items.add(new File(["Hello"],"notes.txt",{type:"text/plain"}));
+  transfer.items.add(new File(["Discard"],"extra.txt",{type:"text/plain"}));
+  const staged=new Promise(resolve=>{
+    let count=0;
+    const off=app.on("onAttachmentAdd",()=>{ if (++count===3) { off(); resolve(); } });
+  });
+  field.dispatchEvent(new ClipboardEvent("paste",{clipboardData:transfer,bubbles:true,cancelable:true}));
+  await staged;
+  check(app.topic().messageIds.length===0,"Wait for send");
+  find('[title="Remove extra.txt"]').click();
+  find('[title="Send message"]').click();
+  const row=app.message(app.topic().messageIds[0]);
+  check(row.attachments.length===2 && row.content==="<p></p>","Pasted file-only message");
+  check(find('[download="notes.txt"]'),"Downloadable file");
+  find('[aria-label="Preview example.png"]').click();
+  check(find(".ed-photo-dialog[open]"),"Image preview");
+  find(".ed-photo-dialog").close();
+  app.createTopic([row.id]);
+  check(app.message(row.id).attachments[0].name==="example.png","Preserve attachment on move");
+  output.textContent="PASS";
+} catch (error) {
+  output.textContent="FAIL · "+error.message;
+  throw error;
+} finally { app.destroy(); }
+</script>
+</html>

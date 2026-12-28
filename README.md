@@ -101,6 +101,21 @@ discussion.renameTopic(""); // Return to an anonymous topic.
 - A topic defaults to `title: null` and `anonymous: true`. Its link displays the first message as ordinary text. Naming it adds a heading above a live preview. Clearing the title restores the original appearance. Authors and message history stay intact.
 - Each article exposes JSON in `data-message` with id, author, date, createdAt, updateHistory, type and the child topicId when applicable. Read it using `JSON.parse(article.dataset.message)`.
 
+## Attachments and clipboard files
+
+Paste one or more images or files into the composer, or use the paperclip. Files stay in the current topic's draft until you send. Remove an individual item with its × button. A message can include files with text, a widget, or no caption. Click a posted image to enlarge it or its filename to download it.
+
+```js
+import { attachmentFromFile } from "./embedded-discussions.mjs";
+const image = await attachmentFromFile(screenshotBlob, "capture.png");
+discussion.send({ content: "<p>Review this screen</p>", attachments: [image] });
+discussion.send({ attachments: [
+  { name: "brief.pdf", url: "/files/brief.pdf", type: "application/pdf", size: 3200 }
+] });
+```
+
+The `attachments` array contains immutable file records. `attachmentFromFile(file, name?)` accepts a File or Blob and produces a serializable data URL. A file-only message has an empty paragraph as its single content root. Edits, topic moves and memory adapter snapshots retain the files. Large data URLs increase memory use and snapshot size. For hosted files, supply an HTTP(S) or root-relative URL. A host that installs the optional `reviewTools` attachment command takes over handling picked and pasted files.
+
 ## Content and widget views
 
 The only body field is `content`. Use one balanced HTML root, with explicit end tags except for void elements. Use `paragraph(text)` to escape plain text. The panel reconstructs allowed HTML, strips inline handlers and styles, and filters URLs. Store raw content as data and use the panel or `richContent(document, content)` to display it. Only register trusted extensions.
@@ -186,7 +201,8 @@ const remove = discussion.registerCommand("welcome", app => app.send("Welcome!")
 | Topics | onRootTopicChange, onSelectionChange, onTopicCreate, onTopicRename, onTopicOpen, onTopicClose, onTopicResolve, onThreadOpen, onThreadClose, onThreadResolve |
 | Composer and widgets | onMenuOpen, onEntityTargetSelect, onArtifactSelect, onWidgetSelect, onWidgetCancel, onRichObjectPaste, onRichObjectAction, onExtensionChange, onCommand |
 | Lifecycle | onMount, onDestroy |
-| Optional review tools | onAttachmentAdd, onAnchorSelect, onRecordingStart, onRecordingStop, onDiarizationComplete, onSpeakerRename, onSegmentClick |
+| Attachments | onAttachmentAdd, onAttachmentRemove |
+| Optional review tools | onAnchorSelect, onRecordingStart, onRecordingStop, onDiarizationComplete, onSpeakerRename, onSegmentClick |
 
 The standalone module also emits legacy onThreadOpen, onThreadClose, onThreadResolve and onReplyCreate notifications for existing listeners. All navigation and posts use topics.
 

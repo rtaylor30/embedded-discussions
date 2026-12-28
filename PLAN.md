@@ -3,6 +3,7 @@
 ## Features
 
 - Render chronological messages with a single HTML content root, with author, ID, creation date and edit history metadata.
+- Stage pasted images and files with a draft, preview images and retain attachments during edits, topic moves and snapshot restoration.
 - Support rich text, charts, diagrams and editable widgets with paired NewView and LiveView renderers, a text fallback and explicit cleanup.
 - Promote one or more non-contiguous messages into an anonymous topic. Show the original message as ordinary text, allow naming it later, and keep the preview live. Preserve the earliest position, stable timestamp ties and the selected records.
 - Store multiple parentless topics in one adapter. Allow any topic to be the root view, with direct links and navigation to its original parent.
@@ -16,6 +17,7 @@
 
 | Files | Responsibilities |
 | --- | --- |
+| src/attachments.mjs | Immutable file records, local file reading, draft staging, preview and download |
 | src/content.mjs | Validate single roots, serialize component state and escape text |
 | src/artifacts.mjs | Artifact catalog adapter, supported types, link URL validation and extension presentation |
 | src/composer.mjs, src/targets.mjs | Command and widget menus, view lifecycle, entity search adapter and selected mention ranges |
