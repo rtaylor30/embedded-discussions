@@ -90,7 +90,49 @@ function seed(size) {
   add(0,"I’ll check with a screen reader and post the results here.");
   add(1,"Great. We’ll keep the pilot open until the checks are in.", {reactions:[{emoji:"👍",userIds:["sam","jo"]}]});
   add(0,"I’ll share the final numbers tomorrow morning.");
-  return { id:"launch", title:"Launch room", messages };
+  const launch = { id:"launch", title:"Launch room", messageIds:messages.map(m => m.id) };
+  const design = [
+    [2,paragraph("I sketched a simpler way to save a color palette. Can we walk through it before the design review?")],
+    [1,componentContent("ed-flow",["Pick colors","Name palette","Save","Share"],"Palette workflow")],
+    [0,paragraph("Could we make sharing optional? I often save a few variations before I show anyone.")],
+    [3,"<p>Good idea. Let’s keep the confirmation small and put <strong>Share</strong> next to the palette name.</p>"],
+    [1,componentContent("ed-checklist",{"Prototype the save action":true,"Check keyboard navigation":false,"Test the share link":false},"Design review tasks")],
+    [2,paragraph("I’ll bring two versions to our next session.")]
+  ].map(([person,content],index) => ({
+    id:"design-" + index, author:people[person], content,
+    createdAt:new Date(Date.UTC(2025,4,6,15,index*3)).toISOString()
+  }));
+  return {
+    rootId:launch.id,
+    topics:[launch,{id:"design",title:"Design studio",messageIds:design.map(m => m.id)}],
+    messages:[...messages,...design]
+  };
+}
+
+const rootLinks = [...document.querySelectorAll("#roots a")];
+function updateLinks() {
+  const {rootTopicId} = api.getState();
+  for (const link of rootLinks) {
+    const topic = api.topic(link.dataset.root);
+    link.querySelector("span").textContent = topic.title ?? "Anonymous topic";
+    link.setAttribute("aria-current",topic.id === rootTopicId ? "page" : "false");
+    link.title = topic.parentId ? "Open as root from " + (api.topic(topic.parentId).title ?? "an anonymous topic")
+      : "Open as root";
+  }
+}
+function followLink() {
+  const id = location.hash.slice("#topic/".length);
+  const target = location.hash.startsWith("#topic/") && storage.getTopic(id) ? id : storage.rootId;
+  if (location.hash !== "#topic/" + target) history.replaceState(null,"","#topic/" + target);
+  api.setRootTopic(target);
+}
+window.addEventListener("hashchange",followLink);
+for (const link of rootLinks) {
+  link.onclick = event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    event.preventDefault();
+    api.setRootTopic(link.dataset.root);
+  };
 }
 
 function load(size = 0) {
@@ -98,7 +140,8 @@ function load(size = 0) {
   log.length = 0;
   output.replaceChildren();
   started = performance.now();
-  storage = new InMemoryStorageAdapter(seed(size));
+  const initial = seed(size);
+  storage = new InMemoryStorageAdapter(initial);
   const key = i => "m" + (size+i);
   const entityTargetProvider = createEntityTargetProvider([
     ...people.map(person => ({type:"person",id:person.id,label:person.name})),
@@ -117,11 +160,14 @@ function load(size = 0) {
     const bundle = app.registerArtifactType("bundle",{label:"Build",icon:"◆",color:"#03674b",background:"#e5f8ee"});
     return () => { source(); bundle(); };
   }
-  api = createDiscussions({ storage, entityTargetProvider, artifactProvider, extensions:[resources], currentUser: people[0], components: {
+  // Stable IDs make the sample links work in a fresh tab and after Reset.
+  const sampleTopics = ["accessibility-review","keyboard-path"];
+  const ids = kind => kind === "topic" && sampleTopics.length ? sampleTopics.shift() : kind + "-" + crypto.randomUUID();
+  api = createDiscussions({ storage, ids, entityTargetProvider, artifactProvider, extensions:[resources], currentUser: people[0], components: {
       "ed-chart":{label:"Bar chart", NewView:chartEditor, LiveView:chart},
       "ed-flow":{label:"Flow diagram", NewView:flowEditor, LiveView:FlowDiagram}
     }, pageSize:40 });
-  api.registerCommand("welcome", app => app.send("Welcome to the launch room!"));
+  api.registerCommand("welcome", app => app.send("Welcome to " + (app.topic().title ?? "the discussion") + "!"));
   api.on("*", event => {
     log.unshift({ ...event, time:new Date().toLocaleTimeString() });
     if (log.length > 150) log.pop();
@@ -133,9 +179,18 @@ function load(size = 0) {
   api.back();
   api.send({ content:componentContent("ed-checklist",{"Check focus order":true,"Test screen reader":false},"Release checks") });
   api.back();
+  api.on("onRootTopicChange",({state}) => {
+    const fragment = "#topic/" + state.rootTopicId;
+    if (location.hash !== fragment) history.pushState(null,"",fragment);
+    updateLinks();
+  });
+  api.on("onTopicRename",updateLinks);
+  api.on("onTopicCreate",updateLinks);
+  followLink();
+  updateLinks();
   api.mount(host);
   const elapsed = Math.round(performance.now() - started);
-  byId("stats").textContent = (size+10).toLocaleString() + " seed messages · " + elapsed + " ms to mount";
+  byId("stats").textContent = initial.messages.length.toLocaleString() + " seed messages · " + elapsed + " ms to mount";
   show();
 }
 
@@ -214,6 +269,9 @@ function show() {
   if (output.firstChild) output.firstChild.open = true;
 }
 for (const b of tabs) b.onclick = () => { tab = b.textContent; show(); };
-byId("stress").onclick = () => load(9990);
+byId("stress").onclick = () => {
+  history.replaceState(null,"","#topic/launch");
+  load(9984);
+};
 byId("reset").onclick = () => load();
 load();

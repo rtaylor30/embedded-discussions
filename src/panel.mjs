@@ -164,7 +164,13 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
     const header = el("header","ed-header");
     const heading = el("h2");
     const total = el("span","ed-count");
-    const back = button("Back to parent", () => api.back(), "back");
+    const hierarchy = el("nav","ed-hierarchy");
+    hierarchy.setAttribute("aria-label","Topic navigation");
+    const parent = button("Back to parent", () => api.back(), "back");
+    const parentName = el("span");
+    parent.append(parentName);
+    const asRoot = button("View as root", () => api.setRootTopic(id));
+    hierarchy.append(parent,asRoot);
     const search = el("input","ed-search");
     search.type = "search";
     search.placeholder = "Find a message";
@@ -187,7 +193,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       titleInput.focus();
       titleInput.select();
     },"edit");
-    header.append(back,heading,total,rename,find,choose,resolve);
+    header.append(heading,total,rename,find,choose,resolve);
     const selection = el("form","ed-inline ed-selection");
     const count = el("span");
     const titleInput = el("input");
@@ -281,7 +287,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       compose.append(file, button("Attach file", () => file.click(), "clip"));
     }
     compose.append(field,submit);
-    section.append(header,editor,search,selection,list,compose);
+    section.append(hierarchy,header,editor,search,selection,list,compose);
     const tools = bindComposer(field, {
       state, widgets:api.widgets, changed, emit:api.emit, onError, topicId:id,
       artifactProvider, artifactTypes:api.artifactTypes,
@@ -306,7 +312,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
         api.commandNames().map(name => ({name,label:"",run:draft => api.run(name,draft)})))
     });
     const rows = new Map();
-    const panel = { section, create, list, rows, back, limit: pageSize, choosing: false };
+    const panel = { section, create, list, rows, parent, limit: pageSize, choosing: false };
     search.oninput = () => { refresh(); list.scrollTop = 0; };
     section.onkeydown = e => {
       if (e.key !== "Escape") return;
@@ -328,7 +334,15 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       rename.hidden = !current;
       if (!current) editor.hidden = true;
       total.textContent = t.messageIds.length;
-      back.hidden = !current || !t.parentId;
+      const isRoot = state.rootTopicId === id;
+      hierarchy.hidden = !current || !t.parentId;
+      asRoot.hidden = isRoot;
+      if (t.parentId && current) {
+        const destination = api.topic(t.parentId);
+        parentName.textContent = destination.title ?? firstLine(destination);
+        parent.title = "Back to parent";
+        parent.setAttribute("aria-label","Back to parent: " + parentName.textContent);
+      }
       compose.hidden = choose.hidden = resolve.hidden = !current;
       choose.setAttribute("aria-pressed", String(panel.choosing));
       resolve.setAttribute("aria-pressed", String(t.resolved));
@@ -390,7 +404,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
     for (const [id,p] of mounted) {
       if (!visible.includes(id)) { p.destroy(); mounted.delete(id); }
     }
-    const dirty = !event || ["onSelectionChange","onTopicOpen","onTopicClose","onExtensionChange"].includes(event.type);
+    const dirty = !event || ["onSelectionChange","onTopicOpen","onTopicClose","onRootTopicChange","onExtensionChange"].includes(event.type);
     if (!dirty && event.state.revision === lastRevision) return;
     lastRevision = state.revision;
     let previous = null;
@@ -406,10 +420,14 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       previous = p.section;
     }
     const current = mounted.get(state.topicId);
-    if (event?.type === "onTopicOpen") current.back.focus({preventScroll:true});
+    if (event?.type === "onTopicOpen" || event?.type === "onRootTopicChange") {
+      current.parent.focus({preventScroll:true});
+    }
     if (event?.type === "onTopicClose") {
       const key = api.topic().messageIds.find(k => api.message(k).topicId === event.detail.previousId);
-      current.rows.get(key)?.node.querySelector(".ed-pointer")?.focus({preventScroll:true});
+      const pointer = current.rows.get(key)?.node.querySelector(".ed-pointer");
+      pointer?.focus({preventScroll:true});
+      pointer?.scrollIntoView({ block:"nearest" });
     }
   }
   let lastRevision;

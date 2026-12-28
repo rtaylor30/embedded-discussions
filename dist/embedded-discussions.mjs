@@ -425,7 +425,8 @@ class InMemoryStorageAdapter {
 
   #validate() {
     const seen = new Set(), used = new Set();
-    const queue = [[this.rootId, null]];
+    if (this.getTopic(this.rootId)?.parentId !== null) throw new RangeError("Invalid default root");
+    const queue = this.rootIds.map(id => [id, null]);
     while (queue.length) {
       const [id, parent] = queue.pop();
       const topic = this.getTopic(id);
@@ -445,6 +446,9 @@ class InMemoryStorageAdapter {
 
   get revision() { return this.#revision; }
   get rootId() { return this.#rootId; }
+  get rootIds() {
+    return Object.freeze([...this.#topics.values()].filter(t => !t.parentId).map(t => t.id));
+  }
   getTopic(id) { return this.#topics.get(id); }
   getMessage(id) { return this.#messages.get(id); }
   exportData() {
@@ -890,7 +894,7 @@ function createEvents(hooks, onEvent, onError) {
 
 // src/discussions.mjs
 /** Headless application. The storage port is synchronous so each command commits once. */
-function createController({ storage, clock, ids, currentUser, hooks = {}, onEvent, onError = console.error }) {
+function createController({ storage, rootTopicId = storage?.rootId, clock, ids, currentUser, hooks = {}, onEvent, onError = console.error }) {
   for (const method of ["getTopic", "getMessage", "commit"]) {
     if (typeof storage?.[method] !== "function") throw new TypeError("Missing storage." + method);
   }
@@ -900,7 +904,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   const components = new Map(), artifacts = new Map(), commands = new Map(), disposers = [];
   for (const [tag, definition] of Object.entries(defaultWidgets)) components.set(tag,defineWidget(tag,definition));
   const hiddenCommands = new Set();
-  let path = [storage.rootId], selected = new Set(), destroyed = false, disposing = false;
+  let path = [rootTopicId], selected = new Set(), destroyed = false, disposing = false;
   if (!Number.isInteger(storage.revision)) throw new TypeError("Missing storage.revision");
   const active = () => {
     if (destroyed) throw new Error("Discussions destroyed");
@@ -925,7 +929,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   }
   function state() {
     return Object.freeze({ path: Object.freeze([...path]), selected: Object.freeze([...selected]),
-      topicId: path.at(-1), revision: storage.revision });
+      rootTopicId: path[0], topicId: path.at(-1), revision: storage.revision });
   }
   function emit(name, detail = {}) {
     active();
@@ -943,15 +947,36 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
     emit(opening ? "onTopicOpen" : "onTopicClose", detail);
     emit(opening ? "onThreadOpen" : "onThreadClose", detail);
   }
-  function navigate(id) {
-    if (id === topic().id) return;
-    const next = [];
-    for (let item = topic(id); item; item = item.parentId ? topic(item.parentId) : null) next.push(item.id);
-    const old = path.at(-1);
-    const opening = !path.includes(id);
-    path = next.reverse();
+  // The view path starts at the chosen entry point. Stored ancestry is independent.
+  function changePath(next, explicitRoot = false) {
+    const previousRootId = path[0], previousId = path.at(-1);
+    path = next;
     selected.clear();
-    navigationEvent(opening, old);
+    if (previousRootId !== path[0] || explicitRoot) {
+      emit("onRootTopicChange", { rootTopicId:path[0], previousRootId, previousId });
+    }
+  }
+  function setRootTopic(id) {
+    const next = topic(required(id,"root topic ID"));
+    if (path.length !== 1 || path[0] !== next.id) changePath([next.id], true);
+  }
+  function navigate(id) {
+    const old = topic();
+    if (id === old.id) return;
+    if (id === old.parentId && id !== null) {
+      topic(id);
+      changePath(path.length > 1 ? path.slice(0,-1) : [id]);
+      navigationEvent(false, old.id);
+      return;
+    }
+    const opening = !path.includes(id);
+    const next = [];
+    for (let item = topic(id); item; item = item.parentId ? topic(item.parentId) : null) {
+      next.push(item.id);
+      if (item.id === path[0]) break;
+    }
+    changePath(next.reverse());
+    navigationEvent(opening, old.id);
   }
   function send(input, topicId = path.at(-1)) {
     const parent = topic(topicId);
@@ -1051,7 +1076,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   }
   const api = {
     storage, currentUser: user, topic, message, getState: state, send, select, clearSelection,
-    createTopic, openTopic: navigate, back() { if (topic().parentId) navigate(topic().parentId); },
+    createTopic, setRootTopic, openTopic: navigate, back() { if (topic().parentId) navigate(topic().parentId); },
     edit, remove, react, renameTopic: title => changeTopic({ title }, "onTopicRename"),
     toggleResolved: () => changeTopic({ resolved: !topic().resolved }, "onTopicResolve"),
     on(name, listener) { active(); return bus.on(name, listener); },
@@ -1208,6 +1233,10 @@ const styles = `
 .ed-panes,.ed-panel { display:flex; min-width:0; min-height:0; flex:1 }
 .ed-panel { flex-direction:column; overflow:hidden }
 .ed-panel + .ed-panel { border-left:1px solid var(--ed-line) }
+.ed-hierarchy { display:flex; align-items:center; justify-content:space-between; padding:5px 12px; gap:8px; border-bottom:1px solid var(--ed-line); background:#f7f9fd; font-size:13px }
+.ed-root .ed-hierarchy button { gap:6px; color:var(--ed-blue); min-width:0; white-space:nowrap }
+.ed-hierarchy button:last-child { flex:none; font-weight:600 }
+.ed-hierarchy span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .ed-header { padding:15px 18px; border-bottom:1px solid var(--ed-line); display:flex; gap:4px; align-items:center }
 .ed-header h2 { margin:0; font-size:17px; letter-spacing:-.025em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .ed-header .ed-count { margin:0 auto 0 5px }
@@ -1446,7 +1475,13 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
     const header = el("header","ed-header");
     const heading = el("h2");
     const total = el("span","ed-count");
-    const back = button("Back to parent", () => api.back(), "back");
+    const hierarchy = el("nav","ed-hierarchy");
+    hierarchy.setAttribute("aria-label","Topic navigation");
+    const parent = button("Back to parent", () => api.back(), "back");
+    const parentName = el("span");
+    parent.append(parentName);
+    const asRoot = button("View as root", () => api.setRootTopic(id));
+    hierarchy.append(parent,asRoot);
     const search = el("input","ed-search");
     search.type = "search";
     search.placeholder = "Find a message";
@@ -1469,7 +1504,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       titleInput.focus();
       titleInput.select();
     },"edit");
-    header.append(back,heading,total,rename,find,choose,resolve);
+    header.append(heading,total,rename,find,choose,resolve);
     const selection = el("form","ed-inline ed-selection");
     const count = el("span");
     const titleInput = el("input");
@@ -1563,7 +1598,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       compose.append(file, button("Attach file", () => file.click(), "clip"));
     }
     compose.append(field,submit);
-    section.append(header,editor,search,selection,list,compose);
+    section.append(hierarchy,header,editor,search,selection,list,compose);
     const tools = bindComposer(field, {
       state, widgets:api.widgets, changed, emit:api.emit, onError, topicId:id,
       artifactProvider, artifactTypes:api.artifactTypes,
@@ -1588,7 +1623,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
         api.commandNames().map(name => ({name,label:"",run:draft => api.run(name,draft)})))
     });
     const rows = new Map();
-    const panel = { section, create, list, rows, back, limit: pageSize, choosing: false };
+    const panel = { section, create, list, rows, parent, limit: pageSize, choosing: false };
     search.oninput = () => { refresh(); list.scrollTop = 0; };
     section.onkeydown = e => {
       if (e.key !== "Escape") return;
@@ -1610,7 +1645,15 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       rename.hidden = !current;
       if (!current) editor.hidden = true;
       total.textContent = t.messageIds.length;
-      back.hidden = !current || !t.parentId;
+      const isRoot = state.rootTopicId === id;
+      hierarchy.hidden = !current || !t.parentId;
+      asRoot.hidden = isRoot;
+      if (t.parentId && current) {
+        const destination = api.topic(t.parentId);
+        parentName.textContent = destination.title ?? firstLine(destination);
+        parent.title = "Back to parent";
+        parent.setAttribute("aria-label","Back to parent: " + parentName.textContent);
+      }
       compose.hidden = choose.hidden = resolve.hidden = !current;
       choose.setAttribute("aria-pressed", String(panel.choosing));
       resolve.setAttribute("aria-pressed", String(t.resolved));
@@ -1672,7 +1715,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
     for (const [id,p] of mounted) {
       if (!visible.includes(id)) { p.destroy(); mounted.delete(id); }
     }
-    const dirty = !event || ["onSelectionChange","onTopicOpen","onTopicClose","onExtensionChange"].includes(event.type);
+    const dirty = !event || ["onSelectionChange","onTopicOpen","onTopicClose","onRootTopicChange","onExtensionChange"].includes(event.type);
     if (!dirty && event.state.revision === lastRevision) return;
     lastRevision = state.revision;
     let previous = null;
@@ -1688,10 +1731,14 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       previous = p.section;
     }
     const current = mounted.get(state.topicId);
-    if (event?.type === "onTopicOpen") current.back.focus({preventScroll:true});
+    if (event?.type === "onTopicOpen" || event?.type === "onRootTopicChange") {
+      current.parent.focus({preventScroll:true});
+    }
     if (event?.type === "onTopicClose") {
       const key = api.topic().messageIds.find(k => api.message(k).topicId === event.detail.previousId);
-      current.rows.get(key)?.node.querySelector(".ed-pointer")?.focus({preventScroll:true});
+      const pointer = current.rows.get(key)?.node.querySelector(".ed-pointer");
+      pointer?.focus({preventScroll:true});
+      pointer?.scrollIntoView({ block:"nearest" });
     }
   }
   let lastRevision;

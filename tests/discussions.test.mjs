@@ -264,3 +264,49 @@ test("artifact types belong to extensions and references serialize without displ
   off();
   assert.deepEqual(supportedArtifacts(rows,app.artifactTypes()),[]);
 });
+
+test("any topic can be a view root, including a hotlinked child in another tree", () => {
+  const storage = new InMemoryStorageAdapter({rootId:"a", topics:[{id:"a"},{id:"b"}]});
+  const app = setup({storage});
+  assert.deepEqual(storage.rootIds,["a","b"]);
+  const a = app.send("A");
+  app.select(a.id);
+  app.setRootTopic("b");
+  assert.deepEqual(app.getState().selected,[]);
+  const b = app.send("B");
+  const child = app.createTopic([b.id]);
+  const grandchild = app.createTopic([b.id]);
+  const revision = storage.revision;
+  app.setRootTopic(child.id);
+  assert.deepEqual(app.getState().path,[child.id]);
+  assert.equal(app.topic().parentId,"b");
+  app.openTopic(grandchild.id);
+  assert.deepEqual(app.getState().path,[child.id,grandchild.id]);
+  app.back();
+  assert.equal(app.getState().rootTopicId,child.id);
+  const events = [];
+  app.on("onRootTopicChange",e=>events.push(e.detail));
+  app.back();
+  assert.deepEqual(app.getState().path,["b"]);
+  assert.equal(events[0].previousRootId,child.id);
+  assert.equal(events[0].rootTopicId,"b");
+  app.setRootTopic("a");
+  assert.deepEqual(app.topic().messageIds,[a.id]);
+  assert.throws(()=>app.setRootTopic("missing"),/Unknown topic/);
+  assert.equal(app.topic().id,"a");
+  assert.equal(storage.revision,revision);
+  const snapshot = JSON.parse(JSON.stringify(storage.exportData()));
+  const direct = setup({storage:new InMemoryStorageAdapter(snapshot),rootTopicId:grandchild.id});
+  assert.deepEqual(direct.getState().path,[grandchild.id]);
+  direct.back();
+  assert.deepEqual(direct.getState().path,[child.id]);
+  direct.back();
+  assert.deepEqual(direct.getState().path,["b"]);
+  assert.equal(direct.storage.rootId,"a");
+});
+
+test("each tree in a multi-root snapshot must have valid ownership", () => {
+  const seed = {rootId:"first",topics:[{id:"first"},{id:"second",messageIds:["missing"]}]};
+  assert.throws(()=>new InMemoryStorageAdapter(seed),/timeline/);
+  assert.throws(()=>new InMemoryStorageAdapter({rootId:"missing",topics:[{id:"a"}]}),/root/);
+});

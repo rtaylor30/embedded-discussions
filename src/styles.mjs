@@ -16,6 +16,10 @@ export const styles = `
 .ed-panes,.ed-panel { display:flex; min-width:0; min-height:0; flex:1 }
 .ed-panel { flex-direction:column; overflow:hidden }
 .ed-panel + .ed-panel { border-left:1px solid var(--ed-line) }
+.ed-hierarchy { display:flex; align-items:center; justify-content:space-between; padding:5px 12px; gap:8px; border-bottom:1px solid var(--ed-line); background:#f7f9fd; font-size:13px }
+.ed-root .ed-hierarchy button { gap:6px; color:var(--ed-blue); min-width:0; white-space:nowrap }
+.ed-hierarchy button:last-child { flex:none; font-weight:600 }
+.ed-hierarchy span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .ed-header { padding:15px 18px; border-bottom:1px solid var(--ed-line); display:flex; gap:4px; align-items:center }
 .ed-header h2 { margin:0; font-size:17px; letter-spacing:-.025em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .ed-header .ed-count { margin:0 auto 0 5px }

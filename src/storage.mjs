@@ -28,7 +28,8 @@ export class InMemoryStorageAdapter {
 
   #validate() {
     const seen = new Set(), used = new Set();
-    const queue = [[this.rootId, null]];
+    if (this.getTopic(this.rootId)?.parentId !== null) throw new RangeError("Invalid default root");
+    const queue = this.rootIds.map(id => [id, null]);
     while (queue.length) {
       const [id, parent] = queue.pop();
       const topic = this.getTopic(id);
@@ -48,6 +49,9 @@ export class InMemoryStorageAdapter {
 
   get revision() { return this.#revision; }
   get rootId() { return this.#rootId; }
+  get rootIds() {
+    return Object.freeze([...this.#topics.values()].filter(t => !t.parentId).map(t => t.id));
+  }
   getTopic(id) { return this.#topics.get(id); }
   getMessage(id) { return this.#messages.get(id); }
   exportData() {

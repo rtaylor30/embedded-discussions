@@ -6,7 +6,7 @@ import { partitionTopic } from "./topics.mjs";
 import { createEvents } from "./events.mjs";
 
 /** Headless application. The storage port is synchronous so each command commits once. */
-export function createController({ storage, clock, ids, currentUser, hooks = {}, onEvent, onError = console.error }) {
+export function createController({ storage, rootTopicId = storage?.rootId, clock, ids, currentUser, hooks = {}, onEvent, onError = console.error }) {
   for (const method of ["getTopic", "getMessage", "commit"]) {
     if (typeof storage?.[method] !== "function") throw new TypeError("Missing storage." + method);
   }
@@ -16,7 +16,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   const components = new Map(), artifacts = new Map(), commands = new Map(), disposers = [];
   for (const [tag, definition] of Object.entries(defaultWidgets)) components.set(tag,defineWidget(tag,definition));
   const hiddenCommands = new Set();
-  let path = [storage.rootId], selected = new Set(), destroyed = false, disposing = false;
+  let path = [rootTopicId], selected = new Set(), destroyed = false, disposing = false;
   if (!Number.isInteger(storage.revision)) throw new TypeError("Missing storage.revision");
   const active = () => {
     if (destroyed) throw new Error("Discussions destroyed");
@@ -41,7 +41,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   }
   function state() {
     return Object.freeze({ path: Object.freeze([...path]), selected: Object.freeze([...selected]),
-      topicId: path.at(-1), revision: storage.revision });
+      rootTopicId: path[0], topicId: path.at(-1), revision: storage.revision });
   }
   function emit(name, detail = {}) {
     active();
@@ -59,15 +59,36 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
     emit(opening ? "onTopicOpen" : "onTopicClose", detail);
     emit(opening ? "onThreadOpen" : "onThreadClose", detail);
   }
-  function navigate(id) {
-    if (id === topic().id) return;
-    const next = [];
-    for (let item = topic(id); item; item = item.parentId ? topic(item.parentId) : null) next.push(item.id);
-    const old = path.at(-1);
-    const opening = !path.includes(id);
-    path = next.reverse();
+  // The view path starts at the chosen entry point. Stored ancestry is independent.
+  function changePath(next, explicitRoot = false) {
+    const previousRootId = path[0], previousId = path.at(-1);
+    path = next;
     selected.clear();
-    navigationEvent(opening, old);
+    if (previousRootId !== path[0] || explicitRoot) {
+      emit("onRootTopicChange", { rootTopicId:path[0], previousRootId, previousId });
+    }
+  }
+  function setRootTopic(id) {
+    const next = topic(required(id,"root topic ID"));
+    if (path.length !== 1 || path[0] !== next.id) changePath([next.id], true);
+  }
+  function navigate(id) {
+    const old = topic();
+    if (id === old.id) return;
+    if (id === old.parentId && id !== null) {
+      topic(id);
+      changePath(path.length > 1 ? path.slice(0,-1) : [id]);
+      navigationEvent(false, old.id);
+      return;
+    }
+    const opening = !path.includes(id);
+    const next = [];
+    for (let item = topic(id); item; item = item.parentId ? topic(item.parentId) : null) {
+      next.push(item.id);
+      if (item.id === path[0]) break;
+    }
+    changePath(next.reverse());
+    navigationEvent(opening, old.id);
   }
   function send(input, topicId = path.at(-1)) {
     const parent = topic(topicId);
@@ -167,7 +188,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   }
   const api = {
     storage, currentUser: user, topic, message, getState: state, send, select, clearSelection,
-    createTopic, openTopic: navigate, back() { if (topic().parentId) navigate(topic().parentId); },
+    createTopic, setRootTopic, openTopic: navigate, back() { if (topic().parentId) navigate(topic().parentId); },
     edit, remove, react, renameTopic: title => changeTopic({ title }, "onTopicRename"),
     toggleResolved: () => changeTopic({ resolved: !topic().resolved }, "onTopicResolve"),
     on(name, listener) { active(); return bus.on(name, listener); },

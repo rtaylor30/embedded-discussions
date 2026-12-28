@@ -18,7 +18,16 @@ main { width:min(1530px,100%); margin:auto; padding:0 clamp(12px,3vw,56px) 24px 
 #intro { font-size:13px; color:#4a5e80; padding:0 0 16px; flex-wrap:wrap }
 #intro strong { font-weight:600 }
 #intro .stats { margin-left:auto; gap:6px; font-variant-numeric:tabular-nums }
-#grid { display:grid; grid-template-columns:minmax(0,1.93fr) minmax(340px,1fr); gap:18px; height:max(650px,calc(100dvh - 145px)) }
+#roots { display:flex; gap:7px; align-items:center; flex-wrap:wrap; margin:0 0 14px }
+#roots > strong { color:#536781; font-size:13px; font-weight:600; margin-right:6px }
+#roots a { display:flex; align-items:center; gap:7px; padding:8px 13px; background:white; border:1px solid #d6ddea; border-radius:8px; color:#344864; font-size:13px; font-weight:600; text-decoration:none; min-width:0; max-width:100% }
+#roots a:hover { border-color:#8aa8ea; color:#2151af }
+#roots a[aria-current=page] { color:white; background:#2855cc; border-color:#2855cc }
+#roots a span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#roots a small { font-size:11px; background:#eaf0fd; color:#3659a3; border-radius:5px; padding:1px 6px; font-weight:500 }
+#roots a[aria-current=page] small { color:white; background:#ffffff26 }
+#roots a svg { width:16px; height:16px; flex:none }
+#grid { display:grid; grid-template-columns:minmax(0,1.93fr) minmax(340px,1fr); gap:18px; height:max(650px,calc(100dvh - 197px)) }
 #host,#inspect { border-radius:15px; overflow:hidden; box-shadow:0 3px 10px #39517d08,0 1px 2px #39517d0a; min-height:0 }
 #host { border:1px solid #d9e0ea }
 #inspect { background:#131d31; color:#c5d0e2; display:flex; flex-direction:column }
@@ -50,7 +59,7 @@ main { width:min(1530px,100%); margin:auto; padding:0 clamp(12px,3vw,56px) 24px 
 .flow { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px 0 }
 .flow b { color:#244892; background:#ebf1ff; padding:8px; border-radius:6px; font-size:12px }
 @media(max-width:1040px) { #grid { grid-template-columns:1fr; height:auto; grid-template-rows:max(560px,74dvh) 480px } #intro .stats { margin-left:0 } }
-@media(max-width:520px) { #top { padding:14px 0 } #top h1 { font-size:17px } #top h1 span { font-size:12px } #intro { font-size:12px } }
+@media(max-width:520px) { #roots { gap:6px } #roots > strong { display:none } #roots a { padding:8px 10px } #top { padding:14px 0 } #top h1 { font-size:17px } #top h1 span { font-size:12px } #intro { font-size:12px } }
 </style>
 </head>
 <body>
@@ -60,6 +69,12 @@ main { width:min(1530px,100%); margin:auto; padding:0 clamp(12px,3vw,56px) 24px 
 <div><button id="stress">Load 10,000 messages</button><button id="reset">↻ &nbsp;Reset</button></div>
 </header>
 <div id="intro"><span><strong>Try it out</strong> &nbsp; Type / for commands, &gt; for widgets, @ for mentions or [[ to link an artifact.</span><span class="stats" id="stats" aria-live="polite"></span></div>
+<nav id="roots" aria-label="Root view">
+<strong>Root view</strong>
+<a href="#topic/launch" data-root="launch"><span>Launch room</span></a>
+<a href="#topic/design" data-root="design"><span>Design studio</span></a>
+<a href="#topic/accessibility-review" data-root="accessibility-review"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v6a3 3 0 0 0 3 3h9m-4-4 4 4-4 4"/></svg><span>Accessibility review</span><small>Embedded</small></a>
+</nav>
 <div id="grid">
 <div id="host"></div>
 <aside id="inspect" aria-label="Inspector">

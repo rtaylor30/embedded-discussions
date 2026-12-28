@@ -39,7 +39,13 @@ npm test
 npm start
 ```
 
-Open [the local workbench](http://127.0.0.1:8917/tests/workbench.html). Open **Accessibility review**, follow the message about focus order to a nested topic, and return using Back. Select two nonadjacent messages and choose **Create topic**. The new topic opens immediately. The pencil in its header lets you give it a title later.
+Open [the local workbench](http://127.0.0.1:8917/tests/workbench.html). **Root view** has three shortcuts.
+
+- [Launch room](http://127.0.0.1:8917/tests/workbench.html#topic/launch) and [Design studio](http://127.0.0.1:8917/tests/workbench.html#topic/design) are independent conversations. Start a draft, switch rooms, then return to see your draft.
+- [Accessibility review](http://127.0.0.1:8917/tests/workbench.html#topic/accessibility-review) opens an embedded topic by itself. Click **‹ Launch room** to go to its parent. Open the blue preview in Launch room to see the same child beside its parent on a wide screen.
+- Follow the message about focus order, then choose **View as root**. The URL follows the displayed root. The sample links survive a reload. Changes made in memory, including newly created topics, last until reset or reload.
+
+Select two nonadjacent messages and choose **Create topic**. The new topic opens immediately. The pencil in its header lets you give it a title later.
 
 Use `/`, `>` or `@` at the start of the composer or after whitespace. Type `[[` anywhere. Filter by typing, use the arrow keys and Enter or Tab to select, and Escape to dismiss.
 
@@ -53,6 +59,25 @@ Use `/`, `>` or `@` at the start of the composer or after whitespace. Type `[[` 
 The Events tab shows ordered payloads. Storage reads the live adapter. Source reads the actual files. Load 10,000 messages to exercise paging and search. Reset creates a fresh instance.
 
 Run `npm run build` after editing the JavaScript. The [build script](build.mjs) links local named ESM imports into one file, without external tools, dynamic imports or source maps. The [plan](PLAN.md) maps features to modules.
+
+## Choosing the root view
+
+```js
+const app = createDiscussions({
+  seed: {
+    rootId: "launch",
+    topics: [{id: "launch", title: "Launch room"}, {id: "design", title: "Design studio"}],
+    messages: []
+  }
+});
+const opener = app.send("Check keyboard navigation");
+const child = app.createTopic("Accessibility review", [opener.id]);
+app.setRootTopic("design");
+app.setRootTopic(child.id);
+app.back(); // Shows Launch room, the stored parent.
+```
+
+The memory adapter's `rootIds` lists all parentless topics. Its `rootId` selects the default starting point. Pass `rootTopicId` to `createDiscussions` to start at any existing topic, or call `setRootTopic(id)` to change it at runtime. Neither command changes message ownership or storage revision. `getState().path` runs from the displayed root to the active topic. Use `topic().parentId` to find the actual parent, including when the path contains a single topic.
 
 ## Message and topic API
 
@@ -158,7 +183,7 @@ const remove = discussion.registerCommand("welcome", app => app.send("Welcome!")
 | Area | Events |
 | --- | --- |
 | Messages | onMessageCreate, onMessageEdit, onMessageDelete, onReactionToggle, onReplyCreate, onBroadcastCreate |
-| Topics | onSelectionChange, onTopicCreate, onTopicRename, onTopicOpen, onTopicClose, onTopicResolve, onThreadOpen, onThreadClose, onThreadResolve |
+| Topics | onRootTopicChange, onSelectionChange, onTopicCreate, onTopicRename, onTopicOpen, onTopicClose, onTopicResolve, onThreadOpen, onThreadClose, onThreadResolve |
 | Composer and widgets | onMenuOpen, onEntityTargetSelect, onArtifactSelect, onWidgetSelect, onWidgetCancel, onRichObjectPaste, onRichObjectAction, onExtensionChange, onCommand |
 | Lifecycle | onMount, onDestroy |
 | Optional review tools | onAttachmentAdd, onAnchorSelect, onRecordingStart, onRecordingStop, onDiarizationComplete, onSpeakerRename, onSegmentClick |
