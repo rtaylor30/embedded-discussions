@@ -1,3 +1,4 @@
+import { Attachment } from "./attachments.mjs";
 import { parseContent } from "./content.mjs";
 export function required(value, field) {
   if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected " + field);
@@ -20,7 +21,9 @@ export class Message {
     this.author = authorOf(raw.author);
     this.createdAt = timestamp(raw.createdAt);
     this.updateHistory = Object.freeze((raw.updateHistory ?? []).map(timestamp));
-    this.content = parseContent(raw.content).content;
+    this.attachments = Object.freeze((raw.attachments ?? []).map(file =>
+      file instanceof Attachment ? file : new Attachment(file)));
+    this.content = parseContent(raw.content === undefined && this.attachments.length ? "<p></p>" : raw.content).content;
     this.reactions = Object.freeze((raw.reactions ?? []).map(r => Object.freeze({
       emoji: required(r.emoji, "emoji"),
       userIds: Object.freeze([...new Set(r.userIds.map(id => required(id, "user ID")))])

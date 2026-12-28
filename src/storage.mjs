@@ -11,7 +11,7 @@ export class InMemoryStorageAdapter {
   /** Supply a single seed topic with messages or a snapshot from exportData(). */
   constructor(seed = {}) {
     const { id = "root", title = null, messages = [], topics, rootId = id } = seed;
-    const rows = messages.map(m => m.type === "TopicMessage" ? new TopicMessage(m) : new Message(m.content === undefined ? { ...m, content:migrateContent(m) } : m));
+    const rows = messages.map(m => m.type === "TopicMessage" ? new TopicMessage(m) : new Message(m.content === undefined && !m.attachments?.length ? { ...m, content:migrateContent(m) } : m));
     const groups = topics ?? [{ id, title, messageIds: orderedIds(rows) }];
     for (const row of rows) {
       if (this.#messages.has(row.id)) throw new RangeError("Duplicate message ID");

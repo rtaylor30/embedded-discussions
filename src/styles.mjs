@@ -63,6 +63,21 @@ export const styles = `
 .ed-inline :is(input,textarea),.ed-search { padding:6px 10px; background:white; border:1px solid #bac7dd; border-radius:7px; flex:1; min-width:80px }
 .ed-inline textarea { width:100%; flex-basis:100% }
 .ed-search { flex:none; margin:10px 16px 0 }
+.ed-files { display:flex; gap:6px; flex-wrap:wrap; max-height:110px; overflow:auto; padding:10px 15px 0 }
+.ed-panel[data-current=false] .ed-files { display:none }
+.ed-chip,.ed-file { display:flex; background:#f6f8fc; border:1px solid var(--ed-line); border-radius:9px; gap:6px; font-size:12px; max-width:100%; align-items:center }
+.ed-chip { padding-left:8px }
+.ed-chip span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.ed-chip img { width:30px; height:30px; object-fit:cover; border-radius:4px }
+.ed-file { flex-direction:column; width:fit-content; margin-top:6px; overflow:hidden; gap:0 }
+.ed-file a,.ed-photo-dialog a { display:block; color:var(--ed-blue); padding:7px 10px; overflow-wrap:anywhere; text-decoration:none }
+.ed-file a:hover { text-decoration:underline }
+.ed-root .ed-file > button { max-width:100%; padding:0; cursor:zoom-in }
+.ed-file > button img { max-width:100%; width:auto; max-height:200px; object-fit:contain }
+.ed-photo-dialog { max-width:94vw; max-height:92dvh; background:white; color:#19263c; border:none; border-radius:14px; padding:12px }
+.ed-photo-dialog::backdrop { background:#0c172caa }
+.ed-photo-dialog img { display:block; max-width:100%; height:auto }
+.ed-root .ed-photo-dialog button { display:block; margin-left:auto; position:sticky; top:0; background:#f4f6fb; color:#19263c }
 .ed-composer { position:relative; background:white; border:1px solid #cdd6e4; border-radius:12px; margin:12px 18px 18px; padding:10px; box-shadow:0 2px 5px #23386208 }
 .ed-root .dc-menu { position:absolute; bottom:calc(100% + 6px); left:0; z-index:5; padding:6px; width:min(340px,100%); max-height:220px; overflow:auto; background:white; border:1px solid var(--ed-line); border-radius:12px; box-shadow:0 8px 24px #20355220 }
 .ed-root .dc-menu strong { display:block; padding:4px 9px; color:var(--ed-muted); font-size:12px }

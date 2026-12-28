@@ -1,3 +1,106 @@
+// src/attachments.mjs
+/** Serialized attachment records survive export and restore without live File objects. */
+class Attachment {
+  constructor({name, url, type = "application/octet-stream", size = null}) {
+    if (typeof name !== "string" || !name.trim()) throw new TypeError("Attachment needs a filename");
+    if (typeof type !== "string" || (size !== null && (!Number.isSafeInteger(size) || size < 0))) {
+      throw new TypeError("Invalid attachment metadata");
+    }
+    if (typeof url !== "string" || !/^(?:https?:\/\/|\/(?![\/\\])|blob:|data:[\w.+/-]+;base64,)/i.test(url)) {
+      throw new TypeError("Invalid attachment URL");
+    }
+    this.name = name.trim();
+    this.url = url;
+    this.type = type.toLowerCase();
+    this.size = size;
+    Object.freeze(this);
+  }
+}
+
+/** Local default for pasted files and generated screenshots. Hosts may supply hosted URLs instead. */
+function attachmentFromFile(file, name = file.name || "attachment") {
+  const type = file.type?.split(";")[0] || "application/octet-stream";
+  if (typeof FileReader !== "undefined") {
+    return new Promise((resolve,reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try { resolve(new Attachment({name,type,size:file.size,url:reader.result})); }
+        catch (error) { reject(error); }
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file.slice(0,file.size,type));
+    });
+  }
+  return file.arrayBuffer().then(buffer => {
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    for (let i=0;i<bytes.length;i+=32768) binary += String.fromCharCode(...bytes.subarray(i,i+32768));
+    return new Attachment({name,type,size:file.size,url:"data:"+type+";base64,"+btoa(binary)});
+  });
+}
+
+function isPhoto(file) {
+  return /^image\/(png|jpe?g|webp|gif|avif|bmp)$/i.test(file.type);
+}
+
+function renderAttachment(doc, file) {
+  const card = doc.createElement("div");
+  card.className = "ed-file";
+  const link = doc.createElement("a");
+  link.href = file.url;
+  link.download = file.name;
+  link.rel = "noopener noreferrer";
+  link.textContent = "↓ " + file.name + (file.size == null ? "" : " · " + (file.size < 1024 ? file.size + " B" : Math.ceil(file.size/1024) + " KB"));
+  if (isPhoto(file)) {
+    const preview = doc.createElement("button");
+    preview.type = "button";
+    preview.setAttribute("aria-label","Preview " + file.name);
+    const image = doc.createElement("img");
+    image.src = file.url;
+    image.alt = file.name;
+    image.loading = "lazy";
+    preview.append(image);
+    preview.onclick = () => {
+      const dialog = doc.createElement("dialog");
+      dialog.className = "ed-photo-dialog";
+      dialog.setAttribute("aria-label",file.name);
+      const close = doc.createElement("button");
+      close.type = "button";
+      close.textContent = "Close";
+      close.onclick = () => dialog.close();
+      dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
+      dialog.onclose = () => dialog.remove();
+      dialog.append(close,image.cloneNode(),link.cloneNode(true));
+      card.append(dialog);
+      dialog.showModal();
+    };
+    card.append(preview);
+  }
+  card.append(link);
+  return card;
+}
+
+/** A draft remains associated with its topic while reads finish, even if the panel is unmounted. */
+function stageFiles(files, draft, topicId, api, onError) {
+  for (const file of files) {
+    const item = { name:file.name || "attachment" };
+    draft.items.push(item);
+    attachmentFromFile(file).then(attachment => {
+      if (!draft.items.includes(item)) return;
+      item.attachment = attachment;
+      draft.redraw?.();
+      api.emit("onAttachmentAdd",{topicId,attachment});
+    }).catch(error => {
+      if (!draft.items.includes(item)) return;
+      draft.items.splice(draft.items.indexOf(item),1);
+      draft.error = "Could not read " + item.name;
+      draft.redraw?.();
+      onError(error);
+    });
+  }
+  draft.redraw?.();
+}
+
 // src/content.mjs
 // Shared by the headless model and the DOM adapter. Require explicit end tags
 // so the same input has one root even outside a browser.
@@ -239,7 +342,9 @@ class Message {
     this.author = authorOf(raw.author);
     this.createdAt = timestamp(raw.createdAt);
     this.updateHistory = Object.freeze((raw.updateHistory ?? []).map(timestamp));
-    this.content = parseContent(raw.content).content;
+    this.attachments = Object.freeze((raw.attachments ?? []).map(file =>
+      file instanceof Attachment ? file : new Attachment(file)));
+    this.content = parseContent(raw.content === undefined && this.attachments.length ? "<p></p>" : raw.content).content;
     this.reactions = Object.freeze((raw.reactions ?? []).map(r => Object.freeze({
       emoji: required(r.emoji, "emoji"),
       userIds: Object.freeze([...new Set(r.userIds.map(id => required(id, "user ID")))])
@@ -408,7 +513,7 @@ class InMemoryStorageAdapter {
   /** Supply a single seed topic with messages or a snapshot from exportData(). */
   constructor(seed = {}) {
     const { id = "root", title = null, messages = [], topics, rootId = id } = seed;
-    const rows = messages.map(m => m.type === "TopicMessage" ? new TopicMessage(m) : new Message(m.content === undefined ? { ...m, content:migrateContent(m) } : m));
+    const rows = messages.map(m => m.type === "TopicMessage" ? new TopicMessage(m) : new Message(m.content === undefined && !m.attachments?.length ? { ...m, content:migrateContent(m) } : m));
     const groups = topics ?? [{ id, title, messageIds: orderedIds(rows) }];
     for (const row of rows) {
       if (this.#messages.has(row.id)) throw new RangeError("Duplicate message ID");
@@ -1280,6 +1385,21 @@ const styles = `
 .ed-inline :is(input,textarea),.ed-search { padding:6px 10px; background:white; border:1px solid #bac7dd; border-radius:7px; flex:1; min-width:80px }
 .ed-inline textarea { width:100%; flex-basis:100% }
 .ed-search { flex:none; margin:10px 16px 0 }
+.ed-files { display:flex; gap:6px; flex-wrap:wrap; max-height:110px; overflow:auto; padding:10px 15px 0 }
+.ed-panel[data-current=false] .ed-files { display:none }
+.ed-chip,.ed-file { display:flex; background:#f6f8fc; border:1px solid var(--ed-line); border-radius:9px; gap:6px; font-size:12px; max-width:100%; align-items:center }
+.ed-chip { padding-left:8px }
+.ed-chip span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.ed-chip img { width:30px; height:30px; object-fit:cover; border-radius:4px }
+.ed-file { flex-direction:column; width:fit-content; margin-top:6px; overflow:hidden; gap:0 }
+.ed-file a,.ed-photo-dialog a { display:block; color:var(--ed-blue); padding:7px 10px; overflow-wrap:anywhere; text-decoration:none }
+.ed-file a:hover { text-decoration:underline }
+.ed-root .ed-file > button { max-width:100%; padding:0; cursor:zoom-in }
+.ed-file > button img { max-width:100%; width:auto; max-height:200px; object-fit:contain }
+.ed-photo-dialog { max-width:94vw; max-height:92dvh; background:white; color:#19263c; border:none; border-radius:14px; padding:12px }
+.ed-photo-dialog::backdrop { background:#0c172caa }
+.ed-photo-dialog img { display:block; max-width:100%; height:auto }
+.ed-root .ed-photo-dialog button { display:block; margin-left:auto; position:sticky; top:0; background:#f4f6fb; color:#19263c }
 .ed-composer { position:relative; background:white; border:1px solid #cdd6e4; border-radius:12px; margin:12px 18px 18px; padding:10px; box-shadow:0 2px 5px #23386208 }
 .ed-root .dc-menu { position:absolute; bottom:calc(100% + 6px); left:0; z-index:5; padding:6px; width:min(340px,100%); max-height:220px; overflow:auto; background:white; border:1px solid var(--ed-line); border-radius:12px; box-shadow:0 8px 24px #20355220 }
 .ed-root .dc-menu strong { display:block; padding:4px 9px; color:var(--ed-muted); font-size:12px }
@@ -1359,6 +1479,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
   const panes = el("div","ed-panes");
   root.append(el("style", "", styles), panes);
   host.append(root);
+  const fileDrafts = new Map();
   const mounted = new Map(), drafts = new Map(), positions = new Map(), widgetDrafts = new Map(), pendingWidgets = new Map();
   const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
   function preview(first, full = false) {
@@ -1369,7 +1490,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       if (!child.messageIds.length) return "No messages yet";
       first = api.message(child.messageIds[0]);
     }
-    const text = contentText(first.content) || parseContent(first.content).tag;
+    const text = contentText(first.content) || first.attachments[0]?.name || parseContent(first.content).tag;
     return full ? text : text.slice(0,140);
   }
   function firstLine(t, full = false) {
@@ -1426,6 +1547,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       }
     }
     content.append(body);
+    for (const file of row.attachments) content.append(renderAttachment(doc,file));
     const reactions = el("div","ed-reactions");
     for (const r of row.reactions) {
       const pill = button(r.emoji + " " + r.userIds.length, () => api.react(row.id,r.emoji));
@@ -1547,20 +1669,56 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
     field.setAttribute("aria-label","Write a message");
     const submit = button("Send message", null, "send", "ed-primary");
     submit.type = "submit";
-    const changed = () => { submit.disabled = state.tag ? !state.content : !field.value.trim(); };
+    const files = fileDrafts.get(id) ?? { items:[] };
+    fileDrafts.set(id,files);
+    const tray = el("div","ed-files");
+    tray.setAttribute("aria-live","polite");
+    const changed = () => {
+      submit.disabled = files.items.some(item => !item.attachment) ||
+        (state.tag ? !state.content : !field.value.trim() && !files.items.length);
+    };
+    files.redraw = () => {
+      tray.replaceChildren();
+      for (const item of files.items) {
+        const chip = el("div","ed-chip");
+        if (item.attachment && /^image\/(png|jpe?g|webp|gif|avif|bmp)$/.test(item.attachment.type)) {
+          const thumb = el("img");
+          thumb.alt = "";
+          thumb.src = item.attachment.url;
+          chip.append(thumb);
+        }
+        chip.append(el("span","",item.name + (item.attachment ? "" : "…")),button("Remove " + item.name,() => {
+          files.items.splice(files.items.indexOf(item),1);
+          files.redraw();
+          api.emit("onAttachmentRemove",{topicId:id,name:item.name});
+        },"close"));
+        tray.append(chip);
+      }
+      if (files.error) tray.append(el("span","",files.error));
+      tray.hidden = !tray.childElementCount;
+      changed();
+    };
+    files.redraw();
+    function attach(chosen) {
+      files.error = "";
+      if (api.hasCommand("attach")) {
+        for (const file of chosen) Promise.resolve(api.run("attach",file)).catch(onError);
+      } else stageFiles(chosen,files,id,api,onError);
+    }
     changed();
     field.oninput = () => {
       drafts.set(id,field.value);
       changed();
-      if (submit.disabled) pendingWidgets.delete(id);
+      if (!field.value.trim()) pendingWidgets.delete(id);
     };
-    field.onpaste = e => {
-      const file = e.clipboardData?.files[0];
-      if (file && api.hasCommand("attach")) {
+    compose.onpaste = e => {
+      const chosen = Array.from(e.clipboardData?.files ?? []);
+      if (chosen.length) {
         e.preventDefault();
-        api.run("attach", file).catch(onError);
+        attach(chosen);
         return;
       }
+      if (e.target !== field) return;
       const text = e.clipboardData?.getData("text/plain");
       if (!text?.trimStart().startsWith("<")) return;
       let parsed;
@@ -1577,9 +1735,13 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
     };
     compose.onsubmit = e => {
       e.preventDefault();
-      if (state.tag ? !state.content : !field.value.trim()) return;
+      if (submit.disabled) return;
       const pending = pendingWidgets.get(id);
-      api.send({ content:tools.content() ?? (pending === field.value ? pending : paragraph(field.value.trim())) }, id);
+      api.send({ content:tools.content() ?? (pending === field.value ? pending : paragraph(field.value.trim())),
+        attachments:files.items.map(item => item.attachment) }, id);
+      files.items.length = 0;
+      files.error = "";
+      files.redraw();
       tools.sent();
       pendingWidgets.delete(id);
       field.value = "";
@@ -1587,18 +1749,16 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       list.scrollTop = list.scrollHeight;
       field.focus();
     };
-    if (api.hasCommand("attach")) {
-      const file = el("input");
-      file.type = "file";
-      file.hidden = true;
-      file.onchange = () => {
-        if (file.files.length) api.run("attach",file.files[0]).catch(onError);
-        file.value = "";
-      };
-      compose.append(file, button("Attach file", () => file.click(), "clip"));
-    }
-    compose.append(field,submit);
-    section.append(hierarchy,header,editor,search,selection,list,compose);
+    const file = el("input");
+    file.type = "file";
+    file.multiple = true;
+    file.hidden = true;
+    file.onchange = () => {
+      attach(Array.from(file.files));
+      file.value = "";
+    };
+    compose.append(file, button("Attach file", () => file.click(), "clip"),field,submit);
+    section.append(hierarchy,header,editor,search,selection,list,tray,compose);
     const tools = bindComposer(field, {
       state, widgets:api.widgets, changed, emit:api.emit, onError, topicId:id,
       artifactProvider, artifactTypes:api.artifactTypes,
@@ -1654,6 +1814,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
         parent.title = "Back to parent";
         parent.setAttribute("aria-label","Back to parent: " + parentName.textContent);
       }
+      tray.hidden = !current || !tray.childElementCount;
       compose.hidden = choose.hidden = resolve.hidden = !current;
       choose.setAttribute("aria-pressed", String(panel.choosing));
       resolve.setAttribute("aria-pressed", String(t.resolved));
@@ -1665,7 +1826,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       const query = search.value.trim().toLowerCase();
       const keys = query ? t.messageIds.filter(key => {
         const m = api.message(key);
-        return [m.author.name,preview(m),m.topicId && firstLine(api.topic(m.topicId))].join(" ").toLowerCase().includes(query);
+        return [m.author.name,...m.attachments.map(a => a.name),preview(m),m.topicId && firstLine(api.topic(m.topicId))].join(" ").toLowerCase().includes(query);
       }) : t.messageIds;
       const visible = keys.slice(-panel.limit);
       // Keep the opening message visible even when the child has several pages.
@@ -1702,6 +1863,7 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
       if (event?.type === "onMessageCreate" && event.detail.topicId === id) list.scrollTop = list.scrollHeight;
     };
     panel.destroy = () => {
+      files.redraw = null;
       tools.destroy();
       positions.set(id,list.scrollTop);
       for (const item of rows.values()) item.dispose();
@@ -1745,12 +1907,14 @@ function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactPr
   const unsubscribe = api.subscribe(refresh);
   return () => {
     unsubscribe();
+    for (const draft of fileDrafts.values()) draft.items.length = 0;
     for (const p of mounted.values()) p.destroy();
     root.remove();
   };
 }
 
 // src/index.mjs
+export { Attachment, attachmentFromFile };
 export { createArtifactProvider };
 export const ArtifactProviderPort = Object.freeze({
   name:"ArtifactProviderPort", methods:Object.freeze(["search"])

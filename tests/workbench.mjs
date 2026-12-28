@@ -239,7 +239,7 @@ async function showSource() {
   const select = node("select");
   select.setAttribute("aria-label","Source file");
   for (const name of ["tests/workbench.mjs","tests/workbench.html","build.mjs",
-    ...["index","content","artifacts","targets","composer","discussions","events","review","model","topics","storage","message_html","panel","styles"].map(key => "src/"+key+".mjs"),
+    ...["index","content","attachments","artifacts","targets","composer","discussions","events","review","model","topics","storage","message_html","panel","styles"].map(key => "src/"+key+".mjs"),
     "dist/embedded-discussions.mjs"]) select.append(node("option",name));
   select.value = source;
   select.onchange = () => { source = select.value; showSource(); };

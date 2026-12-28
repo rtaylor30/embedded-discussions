@@ -310,3 +310,17 @@ test("each tree in a multi-root snapshot must have valid ownership", () => {
   assert.throws(()=>new InMemoryStorageAdapter(seed),/timeline/);
   assert.throws(()=>new InMemoryStorageAdapter({rootId:"missing",topics:[{id:"a"}]}),/root/);
 });
+
+test("file-only messages, edits, topic moves and snapshot restore retain frozen attachments",async()=>{
+  const app=setup();
+  const attachment=await bundle.attachmentFromFile(new Blob(["Hello"],{type:"text/plain"}),"notes.txt");
+  assert.equal(attachment.url,"data:text/plain;base64,SGVsbG8=");
+  const row=app.send({attachments:[attachment]});
+  assert.equal(row.content,"<p></p>");
+  assert.throws(()=>row.attachments.push(attachment));
+  app.edit(row.id,"See notes");
+  app.createTopic([row.id]);
+  const restored = setup({storage:new InMemoryStorageAdapter(JSON.parse(JSON.stringify(app.storage.exportData())))});
+  assert.deepEqual(restored.message(row.id).attachments,[attachment]);
+  assert.throws(()=>app.send({attachments:[{name:"bad",url:"javascript:void(0)"}]}));
+});

@@ -1,3 +1,5 @@
+import { Attachment, attachmentFromFile } from "./attachments.mjs";
+export { Attachment, attachmentFromFile };
 export { createArtifactProvider } from "./artifacts.mjs";
 export const ArtifactProviderPort = Object.freeze({
   name:"ArtifactProviderPort", methods:Object.freeze(["search"])

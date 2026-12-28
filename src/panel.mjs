@@ -1,3 +1,4 @@
+import { renderAttachment, stageFiles } from "./attachments.mjs";
 import { createEntityTargetProvider } from "./targets.mjs";
 import { bindComposer } from "./composer.mjs";
 import { paragraph, parseContent, contentText, withComponentState } from "./content.mjs";
@@ -48,6 +49,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
   const panes = el("div","ed-panes");
   root.append(el("style", "", styles), panes);
   host.append(root);
+  const fileDrafts = new Map();
   const mounted = new Map(), drafts = new Map(), positions = new Map(), widgetDrafts = new Map(), pendingWidgets = new Map();
   const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
   function preview(first, full = false) {
@@ -58,7 +60,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       if (!child.messageIds.length) return "No messages yet";
       first = api.message(child.messageIds[0]);
     }
-    const text = contentText(first.content) || parseContent(first.content).tag;
+    const text = contentText(first.content) || first.attachments[0]?.name || parseContent(first.content).tag;
     return full ? text : text.slice(0,140);
   }
   function firstLine(t, full = false) {
@@ -115,6 +117,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       }
     }
     content.append(body);
+    for (const file of row.attachments) content.append(renderAttachment(doc,file));
     const reactions = el("div","ed-reactions");
     for (const r of row.reactions) {
       const pill = button(r.emoji + " " + r.userIds.length, () => api.react(row.id,r.emoji));
@@ -236,20 +239,56 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
     field.setAttribute("aria-label","Write a message");
     const submit = button("Send message", null, "send", "ed-primary");
     submit.type = "submit";
-    const changed = () => { submit.disabled = state.tag ? !state.content : !field.value.trim(); };
+    const files = fileDrafts.get(id) ?? { items:[] };
+    fileDrafts.set(id,files);
+    const tray = el("div","ed-files");
+    tray.setAttribute("aria-live","polite");
+    const changed = () => {
+      submit.disabled = files.items.some(item => !item.attachment) ||
+        (state.tag ? !state.content : !field.value.trim() && !files.items.length);
+    };
+    files.redraw = () => {
+      tray.replaceChildren();
+      for (const item of files.items) {
+        const chip = el("div","ed-chip");
+        if (item.attachment && /^image\/(png|jpe?g|webp|gif|avif|bmp)$/.test(item.attachment.type)) {
+          const thumb = el("img");
+          thumb.alt = "";
+          thumb.src = item.attachment.url;
+          chip.append(thumb);
+        }
+        chip.append(el("span","",item.name + (item.attachment ? "" : "…")),button("Remove " + item.name,() => {
+          files.items.splice(files.items.indexOf(item),1);
+          files.redraw();
+          api.emit("onAttachmentRemove",{topicId:id,name:item.name});
+        },"close"));
+        tray.append(chip);
+      }
+      if (files.error) tray.append(el("span","",files.error));
+      tray.hidden = !tray.childElementCount;
+      changed();
+    };
+    files.redraw();
+    function attach(chosen) {
+      files.error = "";
+      if (api.hasCommand("attach")) {
+        for (const file of chosen) Promise.resolve(api.run("attach",file)).catch(onError);
+      } else stageFiles(chosen,files,id,api,onError);
+    }
     changed();
     field.oninput = () => {
       drafts.set(id,field.value);
       changed();
-      if (submit.disabled) pendingWidgets.delete(id);
+      if (!field.value.trim()) pendingWidgets.delete(id);
     };
-    field.onpaste = e => {
-      const file = e.clipboardData?.files[0];
-      if (file && api.hasCommand("attach")) {
+    compose.onpaste = e => {
+      const chosen = Array.from(e.clipboardData?.files ?? []);
+      if (chosen.length) {
         e.preventDefault();
-        api.run("attach", file).catch(onError);
+        attach(chosen);
         return;
       }
+      if (e.target !== field) return;
       const text = e.clipboardData?.getData("text/plain");
       if (!text?.trimStart().startsWith("<")) return;
       let parsed;
@@ -266,9 +305,13 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
     };
     compose.onsubmit = e => {
       e.preventDefault();
-      if (state.tag ? !state.content : !field.value.trim()) return;
+      if (submit.disabled) return;
       const pending = pendingWidgets.get(id);
-      api.send({ content:tools.content() ?? (pending === field.value ? pending : paragraph(field.value.trim())) }, id);
+      api.send({ content:tools.content() ?? (pending === field.value ? pending : paragraph(field.value.trim())),
+        attachments:files.items.map(item => item.attachment) }, id);
+      files.items.length = 0;
+      files.error = "";
+      files.redraw();
       tools.sent();
       pendingWidgets.delete(id);
       field.value = "";
@@ -276,18 +319,16 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       list.scrollTop = list.scrollHeight;
       field.focus();
     };
-    if (api.hasCommand("attach")) {
-      const file = el("input");
-      file.type = "file";
-      file.hidden = true;
-      file.onchange = () => {
-        if (file.files.length) api.run("attach",file.files[0]).catch(onError);
-        file.value = "";
-      };
-      compose.append(file, button("Attach file", () => file.click(), "clip"));
-    }
-    compose.append(field,submit);
-    section.append(hierarchy,header,editor,search,selection,list,compose);
+    const file = el("input");
+    file.type = "file";
+    file.multiple = true;
+    file.hidden = true;
+    file.onchange = () => {
+      attach(Array.from(file.files));
+      file.value = "";
+    };
+    compose.append(file, button("Attach file", () => file.click(), "clip"),field,submit);
+    section.append(hierarchy,header,editor,search,selection,list,tray,compose);
     const tools = bindComposer(field, {
       state, widgets:api.widgets, changed, emit:api.emit, onError, topicId:id,
       artifactProvider, artifactTypes:api.artifactTypes,
@@ -343,6 +384,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
         parent.title = "Back to parent";
         parent.setAttribute("aria-label","Back to parent: " + parentName.textContent);
       }
+      tray.hidden = !current || !tray.childElementCount;
       compose.hidden = choose.hidden = resolve.hidden = !current;
       choose.setAttribute("aria-pressed", String(panel.choosing));
       resolve.setAttribute("aria-pressed", String(t.resolved));
@@ -354,7 +396,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       const query = search.value.trim().toLowerCase();
       const keys = query ? t.messageIds.filter(key => {
         const m = api.message(key);
-        return [m.author.name,preview(m),m.topicId && firstLine(api.topic(m.topicId))].join(" ").toLowerCase().includes(query);
+        return [m.author.name,...m.attachments.map(a => a.name),preview(m),m.topicId && firstLine(api.topic(m.topicId))].join(" ").toLowerCase().includes(query);
       }) : t.messageIds;
       const visible = keys.slice(-panel.limit);
       // Keep the opening message visible even when the child has several pages.
@@ -391,6 +433,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
       if (event?.type === "onMessageCreate" && event.detail.topicId === id) list.scrollTop = list.scrollHeight;
     };
     panel.destroy = () => {
+      files.redraw = null;
       tools.destroy();
       positions.set(id,list.scrollTop);
       for (const item of rows.values()) item.dispose();
@@ -434,6 +477,7 @@ export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, art
   const unsubscribe = api.subscribe(refresh);
   return () => {
     unsubscribe();
+    for (const draft of fileDrafts.values()) draft.items.length = 0;
     for (const p of mounted.values()) p.destroy();
     root.remove();
   };
