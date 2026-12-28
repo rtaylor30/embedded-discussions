@@ -70,6 +70,9 @@ export function parseContent(input) {
     const match = open.exec(content);
     if (!match || stack.length >= 64) throw invalid();
     const name = match[1].toLowerCase();
+    // These HTML start tags implicitly close the surrounding element in browsers.
+    if ((stack.includes("p") && /^(article|aside|blockquote|div|dl|figure|footer|h[1-6]|header|hr|main|nav|ol|p|pre|section|table|ul)$/.test(name))
+      || ((name === "button" || name === "a") && stack.includes(name))) throw invalid();
     if (!nativeTags.has(name)) {
       if (stack.length) throw invalid();
       componentName(name);
@@ -95,6 +98,7 @@ export function parseContent(input) {
     else if (name === "br") text += "\n";
   }
   if (!tag || stack.length) throw invalid();
+  if (tag.includes("-") && attributes.has("data-state")) JSON.parse(attributes.get("data-state"));
   return { content, tag, attributes, start, text:decodeContent(text) };
 }
 

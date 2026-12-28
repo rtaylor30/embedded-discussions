@@ -71,6 +71,9 @@ function parseContent(input) {
     const match = open.exec(content);
     if (!match || stack.length >= 64) throw invalid();
     const name = match[1].toLowerCase();
+    // These HTML start tags implicitly close the surrounding element in browsers.
+    if ((stack.includes("p") && /^(article|aside|blockquote|div|dl|figure|footer|h[1-6]|header|hr|main|nav|ol|p|pre|section|table|ul)$/.test(name))
+      || ((name === "button" || name === "a") && stack.includes(name))) throw invalid();
     if (!nativeTags.has(name)) {
       if (stack.length) throw invalid();
       componentName(name);
@@ -96,6 +99,7 @@ function parseContent(input) {
     else if (name === "br") text += "\n";
   }
   if (!tag || stack.length) throw invalid();
+  if (tag.includes("-") && attributes.has("data-state")) JSON.parse(attributes.get("data-state"));
   return { content, tag, attributes, start, text:decodeContent(text) };
 }
 
@@ -137,6 +141,80 @@ function migrateContent(raw) {
   if (raw.topic || raw.topicId) return '<button type="button"></button>';
   if (raw.attachments?.length || raw.audioSegments?.length || raw.richObject) return "<div></div>";
   throw new TypeError("Missing message content");
+}
+
+// src/targets.mjs
+/** @param {any[]} targets @param {number} [limit] */
+function uniqueTargets(targets, limit = 10) {
+  if (!Array.isArray(targets)) throw new TypeError("Entity target search must return an array");
+  const seen = new Set(), result = [];
+  for (const target of targets) {
+    if (result.length >= limit) break;
+    if (!target || typeof target.type !== "string" || typeof target.label !== "string" ||
+      !["string","number"].includes(typeof target.id)) continue;
+    const type = target.type.trim(), id = String(target.id).trim(), label = target.label.trim();
+    const key = JSON.stringify([type,id]);
+    if (!label || !type || !id || seen.has(key)) continue;
+    seen.add(key);
+    result.push(Object.freeze({type,id,label}));
+  }
+  return result;
+}
+
+/** In-memory adapter for the entity target provider port. Supply rows or a function returning current rows.
+ * @param {any[] | Function} source
+ */
+function createEntityTargetProvider(source) {
+  return Object.freeze({
+    search(query, { limit = 10 } = {}) {
+      const rows = typeof source === "function" ? source() : source;
+      const needle = query.trim().toLowerCase();
+      return uniqueTargets(rows.filter(row => [row.type,row.label,row.id].some(value =>
+        String(value).toLowerCase().includes(needle))),limit);
+    }
+  });
+}
+
+/** Track selected ranges through edits. A reference edited internally becomes ordinary text.
+ * @param {any} state @param {string} next
+ */
+function trackReferences(state,next) {
+  const previous = state.previous ?? "";
+  state.previous = next;
+  if (!state.references?.length || previous === next) return;
+  let start = 0, suffix = 0;
+  while (start < Math.min(previous.length,next.length) && previous[start] === next[start]) start++;
+  while (suffix < Math.min(previous.length,next.length)-start && previous[previous.length-1-suffix] === next[next.length-1-suffix]) suffix++;
+  const delta = next.length - previous.length;
+  state.references = state.references.filter(range => {
+    if (range.end <= start) return true;
+    if (range.start < previous.length - suffix) return false;
+    range.start += delta;
+    range.end += delta;
+    return true;
+  });
+}
+
+/** Serialize the exact ranges chosen from the menu. Never infer identity from free text.
+ * @param {any} state @param {string} draft
+ */
+function referenceContent(state,draft) {
+  trackReferences(state,draft);
+  if (!state.references?.length) return null;
+  let html = "", cursor = 0;
+  for (const {start,end,target,artifact} of state.references.slice().sort((a,b) => a.start-b.start)) {
+    if (start < cursor) continue;
+    const visible = draft.slice(start,end);
+    if (artifact && visible === "[[" + artifact.title + "]]") {
+      html += escapeContent(draft.slice(cursor,start)) + '<a data-artifact-type="' + escapeContent(artifact.type)
+        + '" href="' + escapeContent(artifact.url) + '">' + escapeContent(artifact.title) + "</a>";
+    } else if (target && visible === "@" + target.label) {
+      html += escapeContent(draft.slice(cursor,start)) + '<span data-entity-type="' + escapeContent(target.type)
+        + '" data-entity-id="' + escapeContent(target.id) + '">' + escapeContent(visible) + "</span>";
+    } else continue;
+    cursor = end;
+  }
+  return "<p>" + (html + escapeContent(draft.slice(cursor))).trim() + "</p>";
 }
 
 // src/model.mjs
@@ -214,13 +292,13 @@ function insertMessage(topic, message, storage) {
 // src/review.mjs
 /**
  * Optional review tools. The host owns recording permissions, transcription and file URLs.
- * The adapter returns JSON data so a saved thread never depends on a live MediaStream.
+ * The adapter returns JSON data so a saved topic never depends on a live MediaStream.
  */
 function reviewTools({ audio, attachment } = {}) {
   return api => {
     let recording = null;
     const cleanup = [];
-    function command(name, fn) { cleanup.push(api.registerCommand(name, fn)); }
+    function command(name, fn) { cleanup.push(api.registerCommand(name, fn, {menu:false})); }
     command("selectAnchor", (app, anchor, messageId) => app.emit("onAnchorSelect", { anchor, messageId }));
     command("selectSegment", (app, messageId, segmentId) => {
       const segment = componentState(app.message(messageId).content).segments.find(s => s.id === segmentId);
@@ -272,25 +350,45 @@ function reviewTools({ audio, attachment } = {}) {
         } finally { recording = null; }
       });
     }
-    if (!api.renderer("ed-voice")) cleanup.push(api.registerComponent("ed-voice", ({ root, document, data, message }) => {
-      if (typeof data?.url === "string" && /^(https:\/\/|blob:|data:audio\/)/i.test(data.url)) {
-        const player = document.createElement("audio");
-        player.controls = true;
-        player.preload = "none";
-        player.style.maxWidth = "100%";
-        player.src = data.url;
-        root.append(player);
-      }
-      if (Array.isArray(data?.segments)) {
-        for (const segment of data.segments) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.textContent = segment.speakerName + " · " + segment.text;
-          btn.onclick = () => api.run("selectSegment",message.id,segment.id);
-          root.append(btn);
+    if (!api.renderer("ed-voice")) cleanup.push(api.registerComponent("ed-voice", {
+      label:"Voice note",
+      NewView({ root, document, updateData }) {
+        const file = document.createElement("input");
+        file.type = "file";
+        file.accept = "audio/*";
+        file.setAttribute("aria-label","Choose audio");
+        const reader = new document.defaultView.FileReader();
+        file.onchange = () => {
+          reader.abort();
+          updateData(null);
+          const clip = file.files[0];
+          if (!clip?.type.startsWith("audio/")) return;
+          reader.onload = () => updateData({url:reader.result},clip.name);
+          reader.readAsDataURL(clip);
+        };
+        root.append(file);
+        return () => reader.abort();
+      },
+      LiveView({ root, document, data, message }) {
+        if (typeof data?.url === "string" && /^(https:\/\/|blob:|data:audio\/)/i.test(data.url)) {
+          const player = document.createElement("audio");
+          player.controls = true;
+          player.preload = "none";
+          player.style.maxWidth = "100%";
+          player.src = data.url;
+          root.append(player);
         }
+        if (Array.isArray(data?.segments)) {
+          for (const segment of data.segments) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = segment.speakerName + " · " + segment.text;
+            btn.onclick = () => api.run("selectSegment",message.id,segment.id);
+            root.append(btn);
+          }
+        }
+        if (!root.childNodes.length) root.textContent = contentText(message.content);
       }
-      if (!root.childNodes.length) root.textContent = contentText(message.content);
     }));
     return () => {
       if (recording) { recording = null; audio.cancel(); }
@@ -366,6 +464,372 @@ class InMemoryStorageAdapter {
   }
 }
 
+// src/artifacts.mjs
+/** The host owns resource discovery. Extensions own supported types and presentation. */
+function defineArtifactType(type, options) {
+  if (typeof type !== "string" || !type.trim() || type !== type.trim() || !options || typeof options !== "object") {
+    throw new TypeError("Expected an artifact type and presentation");
+  }
+  for (const key of ["label","icon","color","background"]) {
+    if (options[key] != null && typeof options[key] !== "string") throw new TypeError("Invalid artifact " + key);
+  }
+  return Object.freeze({type, label:options.label || type, icon:options.icon, color:options.color, background:options.background});
+}
+
+function artifactURL(value) {
+  if (typeof value !== "string" || !/^(https?:\/\/|\/(?![\/\\]))/i.test(value) || /[\x00-\x1f]/.test(value)) return false;
+  try { return Boolean(new URL(value,"https://example.invalid").host); }
+  catch { return false; }
+}
+
+/** @param {any[]} rows @param {Map<string,any>} types */
+function supportedArtifacts(rows,types,limit = 10) {
+  if (!Array.isArray(rows)) throw new TypeError("Artifact search must return an array");
+  const seen = new Set(), result = [];
+  for (const row of rows) {
+    if (result.length >= limit) break;
+    if (!types.has(row?.type) || !artifactURL(row.url) || typeof row.title !== "string" || !row.title.trim()) continue;
+    const key = JSON.stringify([row.type,row.url]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(Object.freeze({type:row.type,url:row.url,title:row.title.trim()}));
+  }
+  return result;
+}
+
+/** In-memory adapter for small resource catalogs. */
+function createArtifactProvider(rows) {
+  return Object.freeze({
+    search(query,{types,limit = 10}) {
+      const needle = query.trim().toLowerCase();
+      return rows.filter(row => types.includes(row.type) &&
+        [row.type,row.title,row.url].some(value => String(value).toLowerCase().includes(needle))).slice(0,limit);
+    }
+  });
+}
+
+/** Apply trusted display preferences to both suggestions and posted links. */
+function decorateArtifact(element,style) {
+  if (!style) return;
+  const doc = element.ownerDocument;
+  if (style.icon) {
+    const icon = doc.createElement("span");
+    icon.setAttribute("aria-hidden","true");
+    icon.textContent = style.icon + " ";
+    element.prepend(icon);
+  }
+  if (style.color) element.style.color = style.color;
+  if (style.background) element.style.backgroundColor = style.background;
+}
+
+// src/composer.mjs
+/** @param {string} tag @param {any} definition */
+function defineWidget(tag, definition) {
+  componentName(tag);
+  if (typeof definition?.NewView !== "function" || typeof definition?.LiveView !== "function") {
+    throw new TypeError(tag + " requires both NewView and LiveView");
+  }
+  return Object.freeze({ ...definition, tag, label: definition.label || tag });
+}
+
+/** Two usable defaults, even with no host extensions. */
+const defaultWidgets = Object.freeze({
+  "ed-checklist": {
+    label: "Checklist",
+    NewView({ document, root, draft, data, updateData }) {
+      const input = document.createElement("textarea");
+      input.placeholder = "One task per line";
+      input.setAttribute("aria-label", "Checklist items");
+      input.value = data ? Object.keys(data).join("\n") : draft;
+      input.oninput = () => {
+        const tasks = input.value.split("\n").map(s => s.trim()).filter(Boolean);
+        updateData(tasks.length ? Object.fromEntries(tasks.map(t => [t, data?.[t] === true])) : null, tasks.join(" · "));
+      };
+      root.append(input);
+      input.oninput();
+    },
+    LiveView({ document, root, data, updateData, emit }) {
+      for (const [task, done] of Object.entries(data)) {
+        const label = document.createElement("label"), box = document.createElement("input");
+        label.style.display = "block";
+        box.type = "checkbox";
+        box.checked = done;
+        box.onchange = () => {
+          updateData({ ...data, [task]:box.checked });
+          emit("checked",task);
+        };
+        label.append(box, " " + task);
+        root.append(label);
+      }
+    }
+  },
+  "ed-code": {
+    label: "Code snippet",
+    NewView({ document, root, draft, data, updateData }) {
+      const input = document.createElement("textarea");
+      input.placeholder = "Paste or type code";
+      input.setAttribute("aria-label", "Code snippet");
+      input.value = data?.code ?? draft;
+      input.oninput = () => updateData(input.value.trim() ? { code:input.value } : null, input.value);
+      root.append(input);
+      input.oninput();
+    },
+    LiveView({ document, data }) {
+      const pre = document.createElement("pre");
+      pre.textContent = data.code;
+      pre.style.whiteSpace = "pre-wrap";
+      return pre;
+    }
+  }
+});
+
+let menuSerial = 0;
+
+/** The owning topic retains state across panel re-mounts. Only the final HTML crosses the send boundary.
+ * @param {HTMLTextAreaElement} field @param {any} options
+ */
+function bindComposer(field, { state, widgets, commands, emit, changed, entityTargetProvider, artifactProvider, artifactTypes, topicId, onError = console.error }) {
+  const doc = field.ownerDocument;
+  const menu = doc.createElement("div"), editor = doc.createElement("div");
+  menu.className = "dc-menu";
+  menu.id = "discussion-menu-" + ++menuSerial;
+  menu.setAttribute("role","listbox");
+  editor.className = "dc-editor";
+  menu.hidden = editor.hidden = true;
+  field.before(menu, editor);
+  field.setAttribute("aria-haspopup","listbox");
+  field.setAttribute("aria-controls",menu.id);
+  field.setAttribute("aria-expanded","false");
+  let entries = [], current = 0, dispose, token, destroyed = false;
+
+  let request;
+  trackReferences(state,field.value);
+  function close() {
+    request?.abort();
+    request = null;
+    menu.hidden = true;
+    menu.replaceChildren();
+    field.setAttribute("aria-expanded","false");
+    field.removeAttribute("aria-activedescendant");
+    entries = [];
+  }
+  function select(index) {
+    if (!entries.length) return;
+    current = (index + entries.length) % entries.length;
+    const buttons = menu.querySelectorAll("button");
+    buttons.forEach((button,i) => button.setAttribute("aria-selected",String(i === current)));
+    field.setAttribute("aria-activedescendant",buttons[current].id);
+    buttons[current].scrollIntoView({ block:"nearest" });
+  }
+  function reset() {
+    dispose?.();
+    dispose = null;
+    delete state.tag;
+    delete state.content;
+    editor.replaceChildren();
+    editor.hidden = true;
+    field.hidden = false;
+    changed();
+  }
+  function cancel() {
+    const tag = state.tag;
+    reset();
+    field.focus();
+    emit("onWidgetCancel",{tag});
+  }
+  function edit(widget, focus) {
+    state.tag = widget.tag;
+    editor.hidden = false;
+    field.hidden = true;
+    const header = doc.createElement("div"), root = doc.createElement("div"), back = doc.createElement("button");
+    header.className = "dc-widget-title";
+    back.type = "button";
+    back.textContent = "Cancel";
+    back.onclick = cancel;
+    header.append(widget.label, back);
+    editor.replaceChildren(header,root);
+    function setContent(value) {
+      if (destroyed || state.tag !== widget.tag) return;
+      if (value != null && parseContent(value).tag !== widget.tag) throw new TypeError("Expected " + widget.tag);
+      state.content = value;
+      changed();
+    }
+    const context = {
+      document:doc, root, draft:field.value, content:state.content, cancel, setContent,
+      data:state.content ? componentState(state.content) : null,
+      updateData(data, fallback = widget.label) {
+        setContent(data == null ? null : componentContent(widget.tag, data, fallback));
+      }
+    };
+    try {
+      const View = widget.NewView;
+      if (View.prototype instanceof doc.defaultView.HTMLElement) {
+        const name = widget.tag + "-new";
+        const registry = doc.defaultView.customElements;
+        if (!registry.get(name)) registry.define(name, View);
+        if (registry.get(name) !== View) throw new TypeError("Conflicting NewView for " + widget.tag);
+        const element = doc.createElement(name);
+        element["discussion"] = { ...context, root:element };
+        root.append(element);
+      } else {
+        const view = View(context);
+        if (view?.el || view?.nodeType) root.append(view.el ?? view);
+        dispose = typeof view === "function" ? view : () => view?.destroy?.();
+      }
+      changed();
+      if (focus) {
+        /** @type {HTMLElement} */ (root.querySelector("textarea,input,select,button,[tabindex]") ?? back).focus();
+        emit("onWidgetSelect",{tag:widget.tag});
+      }
+    } catch (error) { reset(); onError(error); }
+  }
+  function choose(entry) {
+    close();
+    const { start,end } = token;
+    const replacement = entry.artifact ? "[[" + entry.artifact.title + "]] "
+      : entry.target ? "@" + entry.target.label + " " : "";
+    field.setRangeText(replacement,start,end,"end");
+    field.dispatchEvent(new doc.defaultView.Event("input",{bubbles:true}));
+    close();
+    if (entry.artifact) {
+      (state.references ??= []).push({start, end:start+replacement.length-1, artifact:entry.artifact});
+      emit("onArtifactSelect",{topicId, artifact:entry.artifact});
+      field.focus();
+    } else if (entry.target) {
+      (state.references ??= []).push({start, end:start+replacement.length-1, target:entry.target});
+      emit("onEntityTargetSelect",{topicId,target:entry.target});
+      field.focus();
+    } else if (entry.tag) edit(entry,true);
+    else {
+      try { Promise.resolve(entry.run(field.value)).catch(onError); }
+      catch (error) { onError(error); }
+    }
+  }
+  function show() {
+    trackReferences(state,field.value);
+    const end = field.selectionStart;
+    const before = field.value.slice(0,end);
+    const match = before.match(/(\[\[)([^\[\]\n]*)$/) ?? before.match(/(?:^|\s)([/>@])([\p{L}\p{N}_.-]*)$/u);
+    if (!match || field.hidden || field.selectionEnd !== end) return close();
+    const [,trigger,query] = match;
+    token = { start:end-query.length-trigger.length, end };
+    if (trigger === "@" || trigger === "[[") {
+      close();
+      const artifact = trigger === "[[";
+      if (artifact && !artifactProvider) return;
+      const controller = new AbortController();
+      request = controller;
+      const { signal } = controller;
+      const fail = error => { if (!signal.aborted) { close(); onError(error); } };
+      const display = rows => {
+        if (signal.aborted || destroyed || field.selectionStart !== end) return;
+        entries = artifact
+          ? supportedArtifacts(rows,artifactTypes()).map(artifact => ({artifact}))
+          : uniqueTargets(rows).map(target => ({target}));
+        draw(artifact ? "Artifacts" : "Mention a target",trigger);
+      };
+      try {
+        const result = artifact
+          ? artifactProvider.search(query,{topicId,limit:10,signal,types:[...artifactTypes().keys()]})
+          : entityTargetProvider.search(query,{topicId,limit:10,signal});
+        if (result?.then) Promise.resolve(result).then(display).catch(fail);
+        else display(result);
+      } catch (error) { fail(error); }
+      return;
+    }
+    request?.abort();
+    entries = (trigger === "/" ? commands() : widgets()).filter(item =>
+      [item.label,item.tag,item.name].some(s => s?.toLowerCase().includes(query.toLowerCase())));
+    draw(trigger === "/" ? "Commands" : "Widgets",trigger);
+  }
+  function draw(type,trigger) {
+    if (!entries.length) return close();
+    const opening = menu.hidden;
+    const title = doc.createElement("strong");
+    title.textContent = type;
+    menu.replaceChildren(title);
+    menu.setAttribute("aria-label",type);
+    menu.hidden = false;
+    field.setAttribute("aria-expanded","true");
+    entries.forEach((entry,i) => {
+      const button = doc.createElement("button");
+      button.id = menu.id + "-" + i;
+      button.type = "button";
+      button.tabIndex = -1;
+      button.setAttribute("role","option");
+      if (entry.artifact) {
+        const style = artifactTypes().get(entry.artifact.type);
+        const title = doc.createElement("span"), detail = doc.createElement("small");
+        title.textContent = entry.artifact.title;
+        detail.textContent = style.label;
+        decorateArtifact(title,style);
+        button.append(title,detail);
+      } else if (entry.target) {
+        const {label,type,id} = entry.target;
+        const detail = doc.createElement("small");
+        detail.textContent = type + " · " + id;
+        button.append("@" + label,detail);
+      } else button.textContent = entry.tag ? entry.label : "/" + entry.name + "   " + entry.label;
+      button.onmousedown = e => e.preventDefault();
+      button.onclick = () => choose(entry);
+      menu.append(button);
+    });
+    select(0);
+    if (opening) emit("onMenuOpen",{type,trigger});
+  }
+  function keydown(event) {
+    if (event.isComposing) return;
+    if (menu.hidden && request && event.key === "Escape") close();
+    else if (menu.hidden) return;
+    else if (event.key === "ArrowDown") select(current+1);
+    else if (event.key === "ArrowUp") select(current-1);
+    else if (event.key === "Enter" || event.key === "Tab") choose(entries[current]);
+    else if (event.key === "Escape") close();
+    else { if (["ArrowLeft","ArrowRight","Home","End"].includes(event.key)) close(); return; }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+  function escape(event) {
+    if (event.key === "Escape") { event.stopPropagation(); cancel(); }
+  }
+  field.addEventListener("input",show);
+  field.addEventListener("keydown",keydown,true);
+  field.addEventListener("blur",close);
+  field.addEventListener("click",close);
+  editor.addEventListener("keydown",escape);
+  if (state.tag) {
+    const widget = widgets().find(w => w.tag === state.tag);
+    if (widget) edit(widget,false);
+    else reset();
+  }
+  return {
+    reset,
+    content: () => state.content ?? referenceContent(state,field.value),
+    sent() {
+      close();
+      state.previous = "";
+      state.references = [];
+      reset();
+    },
+    refresh() {
+      if (state.tag && !widgets().some(w => w.tag === state.tag)) reset();
+      if (!menu.hidden) show();
+    },
+    destroy() {
+      destroyed = true;
+      close();
+      dispose?.();
+      field.removeEventListener("input",show);
+      field.removeEventListener("keydown",keydown,true);
+      field.removeEventListener("blur",close);
+      field.removeEventListener("click",close);
+      editor.removeEventListener("keydown",escape);
+      menu.remove();
+      editor.remove();
+    }
+  };
+}
+
 // src/topics.mjs
 /**
  * Partition an already ordered timeline without using click order or re-sorting ties.
@@ -433,7 +897,9 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   if (typeof clock !== "function" || typeof ids !== "function") throw new TypeError("Expected clock and ids functions");
   const user = authorOf(currentUser);
   const bus = createEvents(hooks, onEvent, onError);
-  const components = new Map(), commands = new Map(), disposers = [];
+  const components = new Map(), artifacts = new Map(), commands = new Map(), disposers = [];
+  for (const [tag, definition] of Object.entries(defaultWidgets)) components.set(tag,defineWidget(tag,definition));
+  const hiddenCommands = new Set();
   let path = [storage.rootId], selected = new Set(), destroyed = false, disposing = false;
   if (!Number.isInteger(storage.revision)) throw new TypeError("Missing storage.revision");
   const active = () => {
@@ -571,11 +1037,12 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
     const next = new Topic({ ...topic(), ...patch });
     commit({ topics: [next] });
     emit(event, { topic: next });
+    if (event === "onTopicResolve") emit("onThreadResolve", { topic: next });
   }
   function register(map, name, fn) {
     active();
     required(name, "extension name");
-    if (typeof fn !== "function" || map.has(name)) throw new TypeError("Invalid or duplicate extension " + name);
+    if ((map === commands && typeof fn !== "function") || map.has(name)) throw new TypeError("Invalid or duplicate extension " + name);
     map.set(name, fn);
     emit("onExtensionChange", { name });
     return () => {
@@ -586,7 +1053,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
     storage, currentUser: user, topic, message, getState: state, send, select, clearSelection,
     createTopic, openTopic: navigate, back() { if (topic().parentId) navigate(topic().parentId); },
     edit, remove, react, renameTopic: title => changeTopic({ title }, "onTopicRename"),
-    toggleResolved: () => changeTopic({ resolved: !topic().resolved }, "onThreadResolve"),
+    toggleResolved: () => changeTopic({ resolved: !topic().resolved }, "onTopicResolve"),
     on(name, listener) { active(); return bus.on(name, listener); },
     subscribe(listener) {
       active();
@@ -594,8 +1061,19 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
       return bus.on("*", event => listener(event.state, event));
     },
     hasCommand: name => commands.has(name),
-    emit, renderer: name => components.get(name), registerComponent: (tag, view) => register(components, componentName(tag), view),
-    registerCommand: (name, fn) => register(commands, name, fn),
+    emit, renderer: name => components.get(name)?.LiveView,
+    artifactTypes: () => new Map(artifacts),
+    registerArtifactType: (type,style) => register(artifacts,type,defineArtifactType(type,style)),
+    widgets: () => [...components.values()],
+    registerComponent: (tag, definition) => register(components, tag, defineWidget(tag,definition)),
+    commandNames: () => [...commands.keys()].filter(name => !hiddenCommands.has(name)),
+    registerCommand(name, fn, { menu = true } = {}) {
+      if (!commands.has(name)) {
+        if (menu) hiddenCommands.delete(name);
+        else hiddenCommands.add(name);
+      }
+      return register(commands, name, fn);
+    },
     run(name, ...args) {
       active();
       if (!commands.has(name)) throw new RangeError("Unknown command");
@@ -623,6 +1101,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
       disposers.length = 0;
       components.clear();
       commands.clear();
+      artifacts.clear();
       bus.clear();
     }
   };
@@ -664,7 +1143,7 @@ function richContent(doc, content, extension) {
     for (const { name:key, value } of node.attributes) {
       if (/^(on|style$|is$|srcdoc$|form|autofocus$|id$|name$|slot$|data-message$)/i.test(key)) continue;
       if (key === "href" || key === "src") {
-        if (!/^(https?:\/\/|mailto:)/i.test(value)) continue;
+        if (!(key === "href" && artifactURL(value)) && !/^(https?:\/\/|mailto:)/i.test(value)) continue;
       } else if (!isComponent && !/^(data-|aria-|title$|lang$|dir$|alt$|datetime$|value$|min$|max$|open$|colspan$|rowspan$)/.test(key)) continue;
       element.setAttribute(key,value);
     }
@@ -683,7 +1162,18 @@ function mountMessage(host, message, extension, context) {
   const doc = host.ownerDocument;
   const root = richContent(doc,message.content,extension);
   root.setAttribute("data-message",messageMetadata(message));
-  const state = root.getAttribute("data-state");
+  function styleLink(link) {
+    if (!artifactURL(link.getAttribute("href"))) return;
+    const style = context.artifactTypes?.get(link.getAttribute("data-artifact-type"));
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    decorateArtifact(link,style);
+  }
+  if (message.content.includes("data-artifact-type")) {
+    if (root.matches("a[data-artifact-type]")) styleLink(root);
+    root.querySelectorAll("a[data-artifact-type]").forEach(styleLink);
+  }
+  const state = extension && root.getAttribute("data-state");
   const options = { ...context, document:doc, root, message, data:state ? JSON.parse(state) : null };
   let view;
   if (extension) {
@@ -743,6 +1233,12 @@ const styles = `
 .ed-root .ed-pointer { width:100%; margin-top:4px; background:#f2f6ff; color:var(--ed-blue); text-align:left; gap:12px; border:1px solid #dbe5ff; padding:11px 14px; border-radius:10px }
 .ed-pointer span:first-of-type { flex:1; min-width:0 }
 .ed-pointer small { display:block; font-size:13px; color:#53617a; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.ed-root .ed-pointer.ed-anonymous { color:#354158; background:#fff; font-weight:400 }
+.ed-root .ed-pointer.ed-anonymous:hover { background:#f2f6ff }
+.ed-original { white-space:pre-wrap; overflow-wrap:anywhere }
+.ed-body a[data-artifact-type] { border-radius:5px; padding:1px 4px; text-underline-offset:3px; font-weight:500 }
+.ed-body [data-entity-type] { border-radius:4px; padding:1px 3px; color:var(--ed-blue); background:#edf3ff }
+.ed-root .dc-menu button small { margin-left:auto; padding-left:10px; opacity:.8; overflow-wrap:anywhere }
 .ed-pointer .ed-count { background:#e0eaff; color:var(--ed-blue) }
 .ed-reactions { margin-top:7px }
 .ed-reactions button { border:1px solid var(--ed-line); font-size:12px; min-height:24px; padding:2px 8px; border-radius:30px }
@@ -755,10 +1251,18 @@ const styles = `
 .ed-inline :is(input,textarea),.ed-search { padding:6px 10px; background:white; border:1px solid #bac7dd; border-radius:7px; flex:1; min-width:80px }
 .ed-inline textarea { width:100%; flex-basis:100% }
 .ed-search { flex:none; margin:10px 16px 0 }
-.ed-composer { background:white; border:1px solid #cdd6e4; border-radius:12px; margin:12px 18px 18px; padding:10px; box-shadow:0 2px 5px #23386208 }
+.ed-composer { position:relative; background:white; border:1px solid #cdd6e4; border-radius:12px; margin:12px 18px 18px; padding:10px; box-shadow:0 2px 5px #23386208 }
+.ed-root .dc-menu { position:absolute; bottom:calc(100% + 6px); left:0; z-index:5; padding:6px; width:min(340px,100%); max-height:220px; overflow:auto; background:white; border:1px solid var(--ed-line); border-radius:12px; box-shadow:0 8px 24px #20355220 }
+.ed-root .dc-menu strong { display:block; padding:4px 9px; color:var(--ed-muted); font-size:12px }
+.ed-root .dc-menu button { width:100%; justify-content:flex-start; text-align:left; white-space:pre-wrap; padding:7px 9px }
+.ed-root .dc-menu button[aria-selected=true] { color:var(--ed-blue); background:#ebf0ff }
+.ed-root .dc-editor { flex:1; min-width:0; max-height:190px; overflow:auto }
+.ed-root .dc-editor .dc-widget-title { display:flex; align-items:center; justify-content:space-between; color:var(--ed-blue); font-weight:600 }
+.ed-root .dc-editor :is(textarea,input) { width:100%; border-radius:6px; min-height:64px; border:1px solid var(--ed-line); padding:6px }
+.ed-root .dc-editor [aria-invalid=true] { border-color:#bc4040 }
+.ed-root .dc-editor small { color:var(--ed-muted) }
 .ed-composer:focus-within { border-color:var(--ed-blue) }
-.ed-composer textarea { flex:1; min-width:0; padding:4px 6px; resize:none; border:0; outline:none; background:none; align-self:center; height:32px }
-.ed-composer textarea:focus { height:54px }
+.ed-composer textarea { flex:1; min-width:0; padding:4px 6px; resize:none; border:0; outline:none; background:none; align-self:center; height:48px }
 .ed-root .ed-primary { background:var(--ed-blue); color:white; padding:7px 11px; font-weight:600 }
 .ed-root .ed-primary:hover { color:white; background:#153fac }
 .ed-root .ed-primary:disabled { background:#e8edf5; color:#596b89; cursor:default }
@@ -793,7 +1297,7 @@ const paths = {
 };
 
 /** Render at most two topics. Panels own their DOM, drafts and extension cleanup. */
-function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) {
+function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactProvider, onError = console.error } = {}) {
   if (!Number.isInteger(pageSize) || pageSize < 1) throw new RangeError("Expected positive pageSize");
   const doc = host.ownerDocument;
   function el(tag, cls, text) {
@@ -826,9 +1330,9 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
   const panes = el("div","ed-panes");
   root.append(el("style", "", styles), panes);
   host.append(root);
-  const mounted = new Map(), drafts = new Map(), positions = new Map(), pendingWidgets = new Map();
+  const mounted = new Map(), drafts = new Map(), positions = new Map(), widgetDrafts = new Map(), pendingWidgets = new Map();
   const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-  function preview(first) {
+  function preview(first, full = false) {
     if (!first) return "No messages yet";
     while (first.topicId) {
       const child = api.topic(first.topicId);
@@ -836,10 +1340,11 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       if (!child.messageIds.length) return "No messages yet";
       first = api.message(child.messageIds[0]);
     }
-    return (contentText(first.content) || parseContent(first.content).tag).slice(0,140);
+    const text = contentText(first.content) || parseContent(first.content).tag;
+    return full ? text : text.slice(0,140);
   }
-  function firstLine(t) {
-    return preview(t.messageIds.length ? api.message(t.messageIds[0]) : null);
+  function firstLine(t, full = false) {
+    return preview(t.messageIds.length ? api.message(t.messageIds[0]) : null, full);
   }
 
   function makeRow(row, panel) {
@@ -865,7 +1370,7 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
     let dispose = () => {};
     if (row.topicId) {
       const child = api.topic(row.topicId);
-      const excerpt = firstLine(child);
+      const excerpt = firstLine(child,child.anonymous);
       const link = richContent(doc,row.content);
       link.className = "ed-pointer";
       link.dataset.message = messageMetadata(row);
@@ -875,12 +1380,14 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       link.append(icon("topic"));
       const summary = el("span");
       if (child.title) summary.append(el("strong","",child.title));
-      summary.append(el(child.title ? "small" : "strong","",excerpt));
+      summary.append(el(child.title ? "small" : "span", child.title ? "" : "ed-original",excerpt));
+      link.classList.toggle("ed-anonymous", child.anonymous);
       link.append(summary,el("span","ed-count",String(child.messageIds.length)),icon("next"));
       body.append(link);
     } else {
       try {
         dispose = mountMessage(body, row, api.renderer(parseContent(row.content).tag), {
+          artifactTypes: row.content.includes("data-artifact-type") ? api.artifactTypes() : null,
           updateData: data => api.edit(row.id, { content:withComponentState(row.content,data) }),
           emit: (action, data) => api.emit("onRichObjectAction", { messageId: row.id, action, data })
         });
@@ -999,14 +1506,17 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
     const field = el("textarea");
     field.rows = 2;
     field.value = drafts.get(id) ?? "";
-    field.placeholder = "Write a message…";
+    const state = widgetDrafts.get(id) ?? {};
+    widgetDrafts.set(id,state);
+    field.placeholder = "Message…  / commands  ·  > widgets  ·  @ mention";
     field.setAttribute("aria-label","Write a message");
     const submit = button("Send message", null, "send", "ed-primary");
     submit.type = "submit";
-    submit.disabled = !field.value.trim();
+    const changed = () => { submit.disabled = state.tag ? !state.content : !field.value.trim(); };
+    changed();
     field.oninput = () => {
       drafts.set(id,field.value);
-      submit.disabled = !field.value.trim();
+      changed();
       if (submit.disabled) pendingWidgets.delete(id);
     };
     field.onpaste = e => {
@@ -1032,9 +1542,10 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
     };
     compose.onsubmit = e => {
       e.preventDefault();
-      if (!field.value.trim()) return;
+      if (state.tag ? !state.content : !field.value.trim()) return;
       const pending = pendingWidgets.get(id);
-      api.send({ content:pending === field.value ? pending : paragraph(field.value.trim()) }, id);
+      api.send({ content:tools.content() ?? (pending === field.value ? pending : paragraph(field.value.trim())) }, id);
+      tools.sent();
       pendingWidgets.delete(id);
       field.value = "";
       field.oninput();
@@ -1053,6 +1564,29 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
     }
     compose.append(field,submit);
     section.append(header,editor,search,selection,list,compose);
+    const tools = bindComposer(field, {
+      state, widgets:api.widgets, changed, emit:api.emit, onError, topicId:id,
+      artifactProvider, artifactTypes:api.artifactTypes,
+      entityTargetProvider:entityTargetProvider ?? createEntityTargetProvider(() => {
+        const targets = [{type:"person",id:api.currentUser.id,label:api.currentUser.name}];
+        for (const key of api.topic(id).messageIds) {
+          const row = api.message(key);
+          targets.push({type:"person",id:row.author.id,label:row.author.name});
+          if (row.topicId) {
+            const child = api.topic(row.topicId);
+            targets.push({type:"topic",id:child.id,label:child.title ?? firstLine(child)});
+          }
+        }
+        return targets;
+      }),
+      commands:() => [
+        { name:"search", label:"Find messages", run:() => { search.hidden = false; search.focus(); } },
+        { name:"rename", label:"Name this topic", run:() => rename.click() },
+        { name:"select", label:"Select messages for a topic", run:() => choose.click() },
+        { name:api.topic(id).resolved ? "reopen" : "resolve", label:"Change topic status", run:() => resolve.click() }
+      ].map(item => ({ ...item, run:() => { item.run(); api.emit("onCommand",{name:item.name}); } })).concat(
+        api.commandNames().map(name => ({name,label:"",run:draft => api.run(name,draft)})))
+    });
     const rows = new Map();
     const panel = { section, create, list, rows, back, limit: pageSize, choosing: false };
     search.oninput = () => { refresh(); list.scrollTop = 0; };
@@ -1064,12 +1598,14 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       else api.back();
     };
     panel.update = (state, event, fresh) => {
+      if (event?.type === "onExtensionChange") tools.refresh();
       const t = api.topic(id), current = state.topicId === id;
       const selected = new Set(state.selected);
       section.dataset.topic = id;
       section.dataset.current = String(current);
-      const label = t.title ?? (t.parentId ? firstLine(t) : "Discussion");
+      const label = t.title ?? (t.parentId ? "Topic" : "Discussion");
       section.setAttribute("aria-label", label);
+      heading.hidden = t.anonymous && Boolean(t.parentId);
       heading.textContent = heading.title = label;
       rename.hidden = !current;
       if (!current) editor.hidden = true;
@@ -1123,6 +1659,7 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       if (event?.type === "onMessageCreate" && event.detail.topicId === id) list.scrollTop = list.scrollHeight;
     };
     panel.destroy = () => {
+      tools.destroy();
       positions.set(id,list.scrollTop);
       for (const item of rows.values()) item.dispose();
       section.remove();
@@ -1167,6 +1704,15 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
 }
 
 // src/index.mjs
+export { createArtifactProvider };
+export const ArtifactProviderPort = Object.freeze({
+  name:"ArtifactProviderPort", methods:Object.freeze(["search"])
+});
+export { createEntityTargetProvider };
+export const EntityTargetProviderPort = Object.freeze({
+  name:"EntityTargetProviderPort", methods:Object.freeze(["search"])
+});
+
 export { InMemoryStorageAdapter, reviewTools };
 export { Message, TopicMessage, Topic };
 export { paragraph, componentContent, componentState, contentText, parseContent };
@@ -1174,6 +1720,12 @@ export { messageMetadata, richContent };
 
 /** Create a headless discussion. Mounting is optional and has no global side effects. */
 export function createDiscussions(options = {}) {
+  if (options.artifactProvider != null && typeof options.artifactProvider.search !== "function") {
+    throw new TypeError("ArtifactProviderPort requires search(query, options)");
+  }
+  if (options.entityTargetProvider != null && typeof options.entityTargetProvider.search !== "function") {
+    throw new TypeError("EntityTargetProviderPort requires search(query, options)");
+  }
   const api = createController({
     clock: () => new Date().toISOString(),
     ids: kind => kind + "-" + globalThis.crypto.randomUUID(),
@@ -1192,6 +1744,7 @@ export function createDiscussions(options = {}) {
   };
   api.destroy = () => { unmount?.(); unmount = null; destroy(); };
   for (const [name, renderer] of Object.entries(options.components ?? {})) api.registerComponent(name, renderer);
+  for (const [type,style] of Object.entries(options.artifactTypes ?? {})) api.registerArtifactType(type,style);
   for (const install of options.extensions ?? []) api.use(install);
   return Object.freeze(api);
 }

@@ -1,3 +1,5 @@
+import { createEntityTargetProvider } from "./targets.mjs";
+import { bindComposer } from "./composer.mjs";
 import { paragraph, parseContent, contentText, withComponentState } from "./content.mjs";
 import { messageMetadata, mountMessage, richContent } from "./message_html.mjs";
 import { styles } from "./styles.mjs";
@@ -13,7 +15,7 @@ const paths = {
 };
 
 /** Render at most two topics. Panels own their DOM, drafts and extension cleanup. */
-export function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) {
+export function mountPanel(host, api, { pageSize = 50, entityTargetProvider, artifactProvider, onError = console.error } = {}) {
   if (!Number.isInteger(pageSize) || pageSize < 1) throw new RangeError("Expected positive pageSize");
   const doc = host.ownerDocument;
   function el(tag, cls, text) {
@@ -46,9 +48,9 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
   const panes = el("div","ed-panes");
   root.append(el("style", "", styles), panes);
   host.append(root);
-  const mounted = new Map(), drafts = new Map(), positions = new Map(), pendingWidgets = new Map();
+  const mounted = new Map(), drafts = new Map(), positions = new Map(), widgetDrafts = new Map(), pendingWidgets = new Map();
   const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-  function preview(first) {
+  function preview(first, full = false) {
     if (!first) return "No messages yet";
     while (first.topicId) {
       const child = api.topic(first.topicId);
@@ -56,10 +58,11 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       if (!child.messageIds.length) return "No messages yet";
       first = api.message(child.messageIds[0]);
     }
-    return (contentText(first.content) || parseContent(first.content).tag).slice(0,140);
+    const text = contentText(first.content) || parseContent(first.content).tag;
+    return full ? text : text.slice(0,140);
   }
-  function firstLine(t) {
-    return preview(t.messageIds.length ? api.message(t.messageIds[0]) : null);
+  function firstLine(t, full = false) {
+    return preview(t.messageIds.length ? api.message(t.messageIds[0]) : null, full);
   }
 
   function makeRow(row, panel) {
@@ -85,7 +88,7 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
     let dispose = () => {};
     if (row.topicId) {
       const child = api.topic(row.topicId);
-      const excerpt = firstLine(child);
+      const excerpt = firstLine(child,child.anonymous);
       const link = richContent(doc,row.content);
       link.className = "ed-pointer";
       link.dataset.message = messageMetadata(row);
@@ -95,12 +98,14 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       link.append(icon("topic"));
       const summary = el("span");
       if (child.title) summary.append(el("strong","",child.title));
-      summary.append(el(child.title ? "small" : "strong","",excerpt));
+      summary.append(el(child.title ? "small" : "span", child.title ? "" : "ed-original",excerpt));
+      link.classList.toggle("ed-anonymous", child.anonymous);
       link.append(summary,el("span","ed-count",String(child.messageIds.length)),icon("next"));
       body.append(link);
     } else {
       try {
         dispose = mountMessage(body, row, api.renderer(parseContent(row.content).tag), {
+          artifactTypes: row.content.includes("data-artifact-type") ? api.artifactTypes() : null,
           updateData: data => api.edit(row.id, { content:withComponentState(row.content,data) }),
           emit: (action, data) => api.emit("onRichObjectAction", { messageId: row.id, action, data })
         });
@@ -219,14 +224,17 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
     const field = el("textarea");
     field.rows = 2;
     field.value = drafts.get(id) ?? "";
-    field.placeholder = "Write a message…";
+    const state = widgetDrafts.get(id) ?? {};
+    widgetDrafts.set(id,state);
+    field.placeholder = "Message…  / commands  ·  > widgets  ·  @ mention";
     field.setAttribute("aria-label","Write a message");
     const submit = button("Send message", null, "send", "ed-primary");
     submit.type = "submit";
-    submit.disabled = !field.value.trim();
+    const changed = () => { submit.disabled = state.tag ? !state.content : !field.value.trim(); };
+    changed();
     field.oninput = () => {
       drafts.set(id,field.value);
-      submit.disabled = !field.value.trim();
+      changed();
       if (submit.disabled) pendingWidgets.delete(id);
     };
     field.onpaste = e => {
@@ -252,9 +260,10 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
     };
     compose.onsubmit = e => {
       e.preventDefault();
-      if (!field.value.trim()) return;
+      if (state.tag ? !state.content : !field.value.trim()) return;
       const pending = pendingWidgets.get(id);
-      api.send({ content:pending === field.value ? pending : paragraph(field.value.trim()) }, id);
+      api.send({ content:tools.content() ?? (pending === field.value ? pending : paragraph(field.value.trim())) }, id);
+      tools.sent();
       pendingWidgets.delete(id);
       field.value = "";
       field.oninput();
@@ -273,6 +282,29 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
     }
     compose.append(field,submit);
     section.append(header,editor,search,selection,list,compose);
+    const tools = bindComposer(field, {
+      state, widgets:api.widgets, changed, emit:api.emit, onError, topicId:id,
+      artifactProvider, artifactTypes:api.artifactTypes,
+      entityTargetProvider:entityTargetProvider ?? createEntityTargetProvider(() => {
+        const targets = [{type:"person",id:api.currentUser.id,label:api.currentUser.name}];
+        for (const key of api.topic(id).messageIds) {
+          const row = api.message(key);
+          targets.push({type:"person",id:row.author.id,label:row.author.name});
+          if (row.topicId) {
+            const child = api.topic(row.topicId);
+            targets.push({type:"topic",id:child.id,label:child.title ?? firstLine(child)});
+          }
+        }
+        return targets;
+      }),
+      commands:() => [
+        { name:"search", label:"Find messages", run:() => { search.hidden = false; search.focus(); } },
+        { name:"rename", label:"Name this topic", run:() => rename.click() },
+        { name:"select", label:"Select messages for a topic", run:() => choose.click() },
+        { name:api.topic(id).resolved ? "reopen" : "resolve", label:"Change topic status", run:() => resolve.click() }
+      ].map(item => ({ ...item, run:() => { item.run(); api.emit("onCommand",{name:item.name}); } })).concat(
+        api.commandNames().map(name => ({name,label:"",run:draft => api.run(name,draft)})))
+    });
     const rows = new Map();
     const panel = { section, create, list, rows, back, limit: pageSize, choosing: false };
     search.oninput = () => { refresh(); list.scrollTop = 0; };
@@ -284,12 +316,14 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       else api.back();
     };
     panel.update = (state, event, fresh) => {
+      if (event?.type === "onExtensionChange") tools.refresh();
       const t = api.topic(id), current = state.topicId === id;
       const selected = new Set(state.selected);
       section.dataset.topic = id;
       section.dataset.current = String(current);
-      const label = t.title ?? (t.parentId ? firstLine(t) : "Discussion");
+      const label = t.title ?? (t.parentId ? "Topic" : "Discussion");
       section.setAttribute("aria-label", label);
+      heading.hidden = t.anonymous && Boolean(t.parentId);
       heading.textContent = heading.title = label;
       rename.hidden = !current;
       if (!current) editor.hidden = true;
@@ -343,6 +377,7 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       if (event?.type === "onMessageCreate" && event.detail.topicId === id) list.scrollTop = list.scrollHeight;
     };
     panel.destroy = () => {
+      tools.destroy();
       positions.set(id,list.scrollTop);
       for (const item of rows.values()) item.dispose();
       section.remove();

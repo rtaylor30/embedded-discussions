@@ -41,6 +41,12 @@ export const styles = `
 .ed-root .ed-pointer { width:100%; margin-top:4px; background:#f2f6ff; color:var(--ed-blue); text-align:left; gap:12px; border:1px solid #dbe5ff; padding:11px 14px; border-radius:10px }
 .ed-pointer span:first-of-type { flex:1; min-width:0 }
 .ed-pointer small { display:block; font-size:13px; color:#53617a; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.ed-root .ed-pointer.ed-anonymous { color:#354158; background:#fff; font-weight:400 }
+.ed-root .ed-pointer.ed-anonymous:hover { background:#f2f6ff }
+.ed-original { white-space:pre-wrap; overflow-wrap:anywhere }
+.ed-body a[data-artifact-type] { border-radius:5px; padding:1px 4px; text-underline-offset:3px; font-weight:500 }
+.ed-body [data-entity-type] { border-radius:4px; padding:1px 3px; color:var(--ed-blue); background:#edf3ff }
+.ed-root .dc-menu button small { margin-left:auto; padding-left:10px; opacity:.8; overflow-wrap:anywhere }
 .ed-pointer .ed-count { background:#e0eaff; color:var(--ed-blue) }
 .ed-reactions { margin-top:7px }
 .ed-reactions button { border:1px solid var(--ed-line); font-size:12px; min-height:24px; padding:2px 8px; border-radius:30px }
@@ -53,10 +59,18 @@ export const styles = `
 .ed-inline :is(input,textarea),.ed-search { padding:6px 10px; background:white; border:1px solid #bac7dd; border-radius:7px; flex:1; min-width:80px }
 .ed-inline textarea { width:100%; flex-basis:100% }
 .ed-search { flex:none; margin:10px 16px 0 }
-.ed-composer { background:white; border:1px solid #cdd6e4; border-radius:12px; margin:12px 18px 18px; padding:10px; box-shadow:0 2px 5px #23386208 }
+.ed-composer { position:relative; background:white; border:1px solid #cdd6e4; border-radius:12px; margin:12px 18px 18px; padding:10px; box-shadow:0 2px 5px #23386208 }
+.ed-root .dc-menu { position:absolute; bottom:calc(100% + 6px); left:0; z-index:5; padding:6px; width:min(340px,100%); max-height:220px; overflow:auto; background:white; border:1px solid var(--ed-line); border-radius:12px; box-shadow:0 8px 24px #20355220 }
+.ed-root .dc-menu strong { display:block; padding:4px 9px; color:var(--ed-muted); font-size:12px }
+.ed-root .dc-menu button { width:100%; justify-content:flex-start; text-align:left; white-space:pre-wrap; padding:7px 9px }
+.ed-root .dc-menu button[aria-selected=true] { color:var(--ed-blue); background:#ebf0ff }
+.ed-root .dc-editor { flex:1; min-width:0; max-height:190px; overflow:auto }
+.ed-root .dc-editor .dc-widget-title { display:flex; align-items:center; justify-content:space-between; color:var(--ed-blue); font-weight:600 }
+.ed-root .dc-editor :is(textarea,input) { width:100%; border-radius:6px; min-height:64px; border:1px solid var(--ed-line); padding:6px }
+.ed-root .dc-editor [aria-invalid=true] { border-color:#bc4040 }
+.ed-root .dc-editor small { color:var(--ed-muted) }
 .ed-composer:focus-within { border-color:var(--ed-blue) }
-.ed-composer textarea { flex:1; min-width:0; padding:4px 6px; resize:none; border:0; outline:none; background:none; align-self:center; height:32px }
-.ed-composer textarea:focus { height:54px }
+.ed-composer textarea { flex:1; min-width:0; padding:4px 6px; resize:none; border:0; outline:none; background:none; align-self:center; height:48px }
 .ed-root .ed-primary { background:var(--ed-blue); color:white; padding:7px 11px; font-weight:600 }
 .ed-root .ed-primary:hover { color:white; background:#153fac }
 .ed-root .ed-primary:disabled { background:#e8edf5; color:#596b89; cursor:default }

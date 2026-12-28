@@ -1,3 +1,4 @@
+import { artifactURL, decorateArtifact } from "./artifacts.mjs";
 import { parseContent } from "./content.mjs";
 
 /** @param {any} message */
@@ -34,7 +35,7 @@ export function richContent(doc, content, extension) {
     for (const { name:key, value } of node.attributes) {
       if (/^(on|style$|is$|srcdoc$|form|autofocus$|id$|name$|slot$|data-message$)/i.test(key)) continue;
       if (key === "href" || key === "src") {
-        if (!/^(https?:\/\/|mailto:)/i.test(value)) continue;
+        if (!(key === "href" && artifactURL(value)) && !/^(https?:\/\/|mailto:)/i.test(value)) continue;
       } else if (!isComponent && !/^(data-|aria-|title$|lang$|dir$|alt$|datetime$|value$|min$|max$|open$|colspan$|rowspan$)/.test(key)) continue;
       element.setAttribute(key,value);
     }
@@ -53,7 +54,18 @@ export function mountMessage(host, message, extension, context) {
   const doc = host.ownerDocument;
   const root = richContent(doc,message.content,extension);
   root.setAttribute("data-message",messageMetadata(message));
-  const state = root.getAttribute("data-state");
+  function styleLink(link) {
+    if (!artifactURL(link.getAttribute("href"))) return;
+    const style = context.artifactTypes?.get(link.getAttribute("data-artifact-type"));
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    decorateArtifact(link,style);
+  }
+  if (message.content.includes("data-artifact-type")) {
+    if (root.matches("a[data-artifact-type]")) styleLink(root);
+    root.querySelectorAll("a[data-artifact-type]").forEach(styleLink);
+  }
+  const state = extension && root.getAttribute("data-state");
   const options = { ...context, document:doc, root, message, data:state ? JSON.parse(state) : null };
   let view;
   if (extension) {

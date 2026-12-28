@@ -3,13 +3,13 @@ import { required } from "./model.mjs";
 
 /**
  * Optional review tools. The host owns recording permissions, transcription and file URLs.
- * The adapter returns JSON data so a saved thread never depends on a live MediaStream.
+ * The adapter returns JSON data so a saved topic never depends on a live MediaStream.
  */
 export function reviewTools({ audio, attachment } = {}) {
   return api => {
     let recording = null;
     const cleanup = [];
-    function command(name, fn) { cleanup.push(api.registerCommand(name, fn)); }
+    function command(name, fn) { cleanup.push(api.registerCommand(name, fn, {menu:false})); }
     command("selectAnchor", (app, anchor, messageId) => app.emit("onAnchorSelect", { anchor, messageId }));
     command("selectSegment", (app, messageId, segmentId) => {
       const segment = componentState(app.message(messageId).content).segments.find(s => s.id === segmentId);
@@ -61,25 +61,45 @@ export function reviewTools({ audio, attachment } = {}) {
         } finally { recording = null; }
       });
     }
-    if (!api.renderer("ed-voice")) cleanup.push(api.registerComponent("ed-voice", ({ root, document, data, message }) => {
-      if (typeof data?.url === "string" && /^(https:\/\/|blob:|data:audio\/)/i.test(data.url)) {
-        const player = document.createElement("audio");
-        player.controls = true;
-        player.preload = "none";
-        player.style.maxWidth = "100%";
-        player.src = data.url;
-        root.append(player);
-      }
-      if (Array.isArray(data?.segments)) {
-        for (const segment of data.segments) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.textContent = segment.speakerName + " · " + segment.text;
-          btn.onclick = () => api.run("selectSegment",message.id,segment.id);
-          root.append(btn);
+    if (!api.renderer("ed-voice")) cleanup.push(api.registerComponent("ed-voice", {
+      label:"Voice note",
+      NewView({ root, document, updateData }) {
+        const file = document.createElement("input");
+        file.type = "file";
+        file.accept = "audio/*";
+        file.setAttribute("aria-label","Choose audio");
+        const reader = new document.defaultView.FileReader();
+        file.onchange = () => {
+          reader.abort();
+          updateData(null);
+          const clip = file.files[0];
+          if (!clip?.type.startsWith("audio/")) return;
+          reader.onload = () => updateData({url:reader.result},clip.name);
+          reader.readAsDataURL(clip);
+        };
+        root.append(file);
+        return () => reader.abort();
+      },
+      LiveView({ root, document, data, message }) {
+        if (typeof data?.url === "string" && /^(https:\/\/|blob:|data:audio\/)/i.test(data.url)) {
+          const player = document.createElement("audio");
+          player.controls = true;
+          player.preload = "none";
+          player.style.maxWidth = "100%";
+          player.src = data.url;
+          root.append(player);
         }
+        if (Array.isArray(data?.segments)) {
+          for (const segment of data.segments) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = segment.speakerName + " · " + segment.text;
+            btn.onclick = () => api.run("selectSegment",message.id,segment.id);
+            root.append(btn);
+          }
+        }
+        if (!root.childNodes.length) root.textContent = contentText(message.content);
       }
-      if (!root.childNodes.length) root.textContent = contentText(message.content);
     }));
     return () => {
       if (recording) { recording = null; audio.cancel(); }

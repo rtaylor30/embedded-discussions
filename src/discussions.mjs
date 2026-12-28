@@ -1,4 +1,6 @@
-import { paragraph, componentName } from "./content.mjs";
+import { defineArtifactType } from "./artifacts.mjs";
+import { defineWidget, defaultWidgets } from "./composer.mjs";
+import { paragraph } from "./content.mjs";
 import { Message, TopicMessage, Topic, authorOf, required, insertMessage } from "./model.mjs";
 import { partitionTopic } from "./topics.mjs";
 import { createEvents } from "./events.mjs";
@@ -11,7 +13,9 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   if (typeof clock !== "function" || typeof ids !== "function") throw new TypeError("Expected clock and ids functions");
   const user = authorOf(currentUser);
   const bus = createEvents(hooks, onEvent, onError);
-  const components = new Map(), commands = new Map(), disposers = [];
+  const components = new Map(), artifacts = new Map(), commands = new Map(), disposers = [];
+  for (const [tag, definition] of Object.entries(defaultWidgets)) components.set(tag,defineWidget(tag,definition));
+  const hiddenCommands = new Set();
   let path = [storage.rootId], selected = new Set(), destroyed = false, disposing = false;
   if (!Number.isInteger(storage.revision)) throw new TypeError("Missing storage.revision");
   const active = () => {
@@ -149,11 +153,12 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
     const next = new Topic({ ...topic(), ...patch });
     commit({ topics: [next] });
     emit(event, { topic: next });
+    if (event === "onTopicResolve") emit("onThreadResolve", { topic: next });
   }
   function register(map, name, fn) {
     active();
     required(name, "extension name");
-    if (typeof fn !== "function" || map.has(name)) throw new TypeError("Invalid or duplicate extension " + name);
+    if ((map === commands && typeof fn !== "function") || map.has(name)) throw new TypeError("Invalid or duplicate extension " + name);
     map.set(name, fn);
     emit("onExtensionChange", { name });
     return () => {
@@ -164,7 +169,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
     storage, currentUser: user, topic, message, getState: state, send, select, clearSelection,
     createTopic, openTopic: navigate, back() { if (topic().parentId) navigate(topic().parentId); },
     edit, remove, react, renameTopic: title => changeTopic({ title }, "onTopicRename"),
-    toggleResolved: () => changeTopic({ resolved: !topic().resolved }, "onThreadResolve"),
+    toggleResolved: () => changeTopic({ resolved: !topic().resolved }, "onTopicResolve"),
     on(name, listener) { active(); return bus.on(name, listener); },
     subscribe(listener) {
       active();
@@ -172,8 +177,19 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
       return bus.on("*", event => listener(event.state, event));
     },
     hasCommand: name => commands.has(name),
-    emit, renderer: name => components.get(name), registerComponent: (tag, view) => register(components, componentName(tag), view),
-    registerCommand: (name, fn) => register(commands, name, fn),
+    emit, renderer: name => components.get(name)?.LiveView,
+    artifactTypes: () => new Map(artifacts),
+    registerArtifactType: (type,style) => register(artifacts,type,defineArtifactType(type,style)),
+    widgets: () => [...components.values()],
+    registerComponent: (tag, definition) => register(components, tag, defineWidget(tag,definition)),
+    commandNames: () => [...commands.keys()].filter(name => !hiddenCommands.has(name)),
+    registerCommand(name, fn, { menu = true } = {}) {
+      if (!commands.has(name)) {
+        if (menu) hiddenCommands.delete(name);
+        else hiddenCommands.add(name);
+      }
+      return register(commands, name, fn);
+    },
     run(name, ...args) {
       active();
       if (!commands.has(name)) throw new RangeError("Unknown command");
@@ -201,6 +217,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
       disposers.length = 0;
       components.clear();
       commands.clear();
+      artifacts.clear();
       bus.clear();
     }
   };

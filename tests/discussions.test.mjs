@@ -104,12 +104,12 @@ test("instance-local commands, nested events, error isolation, unsubscribe and d
   off(); stop();
   let disposed=0;
   app.use(api=>{
-    const remove=api.registerComponent("ed-plot",()=>{});
+    const remove=api.registerComponent("ed-plot",{LiveView(){},NewView(){}});
     api.registerCommand("post",a=>a.send("post"));
     return ()=>{remove();disposed++;};
   });
   app.run("post");
-  assert.throws(()=>app.registerComponent("ed-plot",()=>{}));
+  assert.throws(()=>app.registerComponent("ed-plot",{LiveView(){},NewView(){}}));
   assert.throws(()=>setup().run("post"));
   app.destroy(); app.destroy();
   assert.equal(disposed,1);
@@ -136,7 +136,7 @@ test("review event hooks and broadcasts work with injected adapters",async()=>{
   app.toggleResolved();
   app.back();
   for(const name of ["onReplyCreate","onBroadcastCreate","onRecordingStart","onRecordingStop",
-    "onDiarizationComplete","onSpeakerRename","onSegmentClick","onThreadResolve","onAnchorSelect",
+    "onDiarizationComplete","onSpeakerRename","onSegmentClick","onThreadResolve","onTopicResolve","onAnchorSelect",
     "onAttachmentAdd","onThreadOpen","onThreadClose"]) assert.ok(events.includes(name),name);
 });
 
@@ -191,7 +191,7 @@ test("anonymous by default, first-message preview, rename and clear without movi
 test("only one content root crosses commands, events and storage",()=>{
   const app=setup(), before=app.getState();
   for (const content of [null,[],{},42,"","bare","<p>unclosed","<b>x</b>extra","<p>a</p><p>b</p>",
-    "<ed-test/>","<script>bad()</script>","<i><b></i></b>"]) {
+    "<ed-test/>","<p><div>split</div></p>",'<ed-demo data-state="bad"></ed-demo>',"<script>bad()</script>","<i><b></i></b>"]) {
     assert.throws(()=>app.send({content}));
   }
   assert.throws(()=>app.send({text:"bad"}));
@@ -206,4 +206,61 @@ test("only one content root crosses commands, events and storage",()=>{
     assert.equal(typeof row.content,"string");
     for (const key of ["text","html","widget","data"]) assert.ok(!(key in row));
   }
+});
+
+test("both views are mandatory and menu registrations are disposable", () => {
+  const app = setup();
+  for (const invalid of [()=>{}, {}, {LiveView(){}}, {NewView(){}}]) {
+    assert.throws(() => app.registerComponent("ed-custom",invalid), /NewView and LiveView/);
+  }
+  const views = { label:"Custom", NewView(){}, LiveView(){} };
+  const off = app.registerComponent("ed-custom",views);
+  assert.equal(app.renderer("ed-custom"),views.LiveView);
+  assert.equal(app.widgets().find(w => w.tag === "ed-custom").NewView,views.NewView);
+  off();
+  assert.equal(app.renderer("ed-custom"),undefined);
+  const stop = app.registerCommand("hello",()=>{});
+  app.registerCommand("internal",()=>{}, {menu:false});
+  assert.deepEqual(app.commandNames(),["hello"]);
+  stop();
+  assert.deepEqual(app.commandNames(),[]);
+});
+
+test("the provider searches labels, IDs and types without merging different kinds", () => {
+  const targets = [{type:"person",id:42,label:"Ada"}, {type:"team",id:42,label:"Alpha"}];
+  const provider = bundle.createEntityTargetProvider([...targets,targets[0]]);
+  assert.deepEqual(provider.search("42").map(t => t.type),["person","team"]);
+  assert.equal(provider.search("TEAM")[0].label,"Alpha");
+  assert.equal(provider.search("ad")[0].id,"42");
+  assert.equal(provider.search("",{limit:1}).length,1);
+  assert.throws(()=>setup({entityTargetProvider:{}}),/EntityTargetProviderPort/);
+});
+
+test("editing around mentions preserves the chosen target and editing inside removes identity",async()=>{
+  const {referenceContent}=await import("../src/targets.mjs");
+  const state={previous:"@A & B ",references:[{start:0,end:6,target:{label:"A & B",type:"project",id:'x"1'}}]};
+  const content=referenceContent(state,"Hello @A & B ");
+  assert.equal(content,'<p>Hello <span data-entity-type="project" data-entity-id="x&quot;1">@A &amp; B</span></p>');
+  assert.equal(referenceContent(state,"Hello @A & D "),null);
+});
+
+test("artifact types belong to extensions and references serialize without display settings", async () => {
+  const {supportedArtifacts}=await import("../src/artifacts.mjs");
+  const {referenceContent}=await import("../src/targets.mjs");
+  assert.throws(()=>setup({artifactProvider:{}}),/ArtifactProviderPort/);
+  const app=setup(), style={icon:"◆",label:"Document",color:"blue"};
+  const off=app.registerArtifactType("doc",style);
+  const artifact={type:"doc",title:"Plan & review",url:"https://example.org/plan?a=1&b=2"};
+  const rows=[artifact,artifact,{...artifact,type:"unknown"},{...artifact,url:"javascript:bad()"}];
+  assert.deepEqual(supportedArtifacts(rows,app.artifactTypes()),[artifact]);
+  assert.deepEqual(bundle.createArtifactProvider(rows).search("plan",{types:["doc"],limit:1}),[artifact]);
+  const draft="[[Plan & review]]";
+  const state={previous:draft,references:[{start:0,end:draft.length,artifact}]};
+  const content=referenceContent(state,draft);
+  assert.equal(content,'<p><a data-artifact-type="doc" href="https://example.org/plan?a=1&amp;b=2">Plan &amp; review</a></p>');
+  const row=app.send({content});
+  const child=app.createTopic([row.id]);
+  assert.equal(app.message(child.messageIds[0]).content,content);
+  off();
+  assert.deepEqual(supportedArtifacts(rows,app.artifactTypes()),[]);
 });

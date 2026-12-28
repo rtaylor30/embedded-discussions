@@ -1,4 +1,4 @@
-import { paragraph, componentContent, createDiscussions, InMemoryStorageAdapter } from "../dist/embedded-discussions.mjs";
+import { createArtifactProvider, createEntityTargetProvider, paragraph, componentContent, createDiscussions, InMemoryStorageAdapter } from "../dist/embedded-discussions.mjs";
 
 const byId = id => document.getElementById(id);
 const host = byId("host"), output = byId("output"), tools = byId("tools");
@@ -33,34 +33,42 @@ class FlowDiagram extends HTMLElement {
   connectedCallback() {
     const { data, root } = this.discussion;
     root.replaceChildren();
-  const diagram = node("div",undefined,"flow");
-  for (const step of data) {
-    if (diagram.childNodes.length) diagram.append("→");
-    diagram.append(node("b",step));
-  }
+    const diagram = node("div",undefined,"flow");
+    for (const step of data) {
+      if (diagram.childNodes.length) diagram.append("→");
+      diagram.append(node("b",step));
+    }
     root.append(diagram);
   }
 }
 
-// A command and an editable message widget share an extension lifecycle.
-function checklist(api) {
-  const offView = api.registerComponent("ed-checklist", ({ data, root, updateData, emit }) => {
-    for (const [label,done] of Object.entries(data)) {
-      const line = node("label"), box = node("input");
-      line.style.display = "block";
-      box.type = "checkbox";
-      box.checked = done;
-      box.onchange = () => {
-        updateData({ ...data, [label]: box.checked });
-        emit("checked", label);
-      };
-      line.append(box," " + label);
-      root.append(line);
-    }
-  });
-  const offCommand = api.registerCommand("checklist", (app, data) =>
-    app.send({content:componentContent("ed-checklist",data,"Release checks")}));
-  return () => { offCommand(); offView(); };
+function chartEditor({ document, root, draft, data, updateData }) {
+  const field = document.createElement("textarea");
+  field.setAttribute("aria-label","Chart rows");
+  field.placeholder = "One label and percentage per line";
+  field.value = data?.map(pair => pair.join(", ")).join("\n") ?? (draft.trim() || "Baseline, 58\nPilot, 89");
+  const hint = node("small","Enter one label and a number from 0 to 100 per line, separated by a comma.");
+  field.oninput = () => {
+    const rows = field.value.trim().split("\n").map(line => line.split(",").map(part => part.trim()));
+    const valid = rows.every(([label, value, extra]) => label && value && extra === undefined && Number(value) >= 0 && Number(value) <= 100);
+    field.setAttribute("aria-invalid",String(!valid));
+    updateData(valid ? rows.map(([label,value]) => [label,Number(value)]) : null, "Onboarding by cohort");
+  };
+  root.append(field, hint);
+  field.oninput();
+}
+
+function flowEditor({ document, root, draft, data, updateData }) {
+  const field = document.createElement("textarea");
+  field.setAttribute("aria-label","Diagram steps");
+  field.placeholder = "One step per line";
+  field.value = data?.join("\n") ?? (draft.trim() || "Start\nReview\nDone");
+  field.oninput = () => {
+    const steps = field.value.split("\n").map(s => s.trim()).filter(Boolean);
+    updateData(steps.length ? steps : null, steps.join(" → "));
+  };
+  root.append(field);
+  field.oninput();
 }
 
 function seed(size) {
@@ -92,8 +100,28 @@ function load(size = 0) {
   started = performance.now();
   storage = new InMemoryStorageAdapter(seed(size));
   const key = i => "m" + (size+i);
-  api = createDiscussions({ storage, currentUser: people[0], components: { "ed-chart":chart, "ed-flow":FlowDiagram },
-    extensions:[checklist], pageSize:40 });
+  const entityTargetProvider = createEntityTargetProvider([
+    ...people.map(person => ({type:"person",id:person.id,label:person.name})),
+    {type:"team",id:"qa",label:"Quality assurance"},
+    {type:"project",id:"launch",label:"Launch room"},
+    {type:"task",id:"42",label:"Invite accessibility"},
+    {type:"milestone",id:"42",label:"Pilot launch"}
+  ]);
+  const artifactProvider = createArtifactProvider([
+    {type:"source",title:"Composer source",url:"/src/composer.mjs"},
+    {type:"source",title:"Topic model",url:"/src/model.mjs"},
+    {type:"bundle",title:"Discussion bundle",url:"/dist/embedded-discussions.mjs"}
+  ]);
+  function resources(app) {
+    const source = app.registerArtifactType("source",{label:"Source file",icon:"⌘",color:"#2151af",background:"#edf3ff"});
+    const bundle = app.registerArtifactType("bundle",{label:"Build",icon:"◆",color:"#03674b",background:"#e5f8ee"});
+    return () => { source(); bundle(); };
+  }
+  api = createDiscussions({ storage, entityTargetProvider, artifactProvider, extensions:[resources], currentUser: people[0], components: {
+      "ed-chart":{label:"Bar chart", NewView:chartEditor, LiveView:chart},
+      "ed-flow":{label:"Flow diagram", NewView:flowEditor, LiveView:FlowDiagram}
+    }, pageSize:40 });
+  api.registerCommand("welcome", app => app.send("Welcome to the launch room!"));
   api.on("*", event => {
     log.unshift({ ...event, time:new Date().toLocaleTimeString() });
     if (log.length > 150) log.pop();
@@ -103,7 +131,7 @@ function load(size = 0) {
   api.createTopic("Accessibility review",[7,5,3,6,4].map(key));
   api.createTopic([key(4),key(5)]);
   api.back();
-  api.run("checklist",{"Check focus order":true,"Test screen reader":false});
+  api.send({ content:componentContent("ed-checklist",{"Check focus order":true,"Test screen reader":false},"Release checks") });
   api.back();
   api.mount(host);
   const elapsed = Math.round(performance.now() - started);
@@ -156,7 +184,7 @@ async function showSource() {
   const select = node("select");
   select.setAttribute("aria-label","Source file");
   for (const name of ["tests/workbench.mjs","tests/workbench.html","build.mjs",
-    ...["index","content","discussions","events","review","model","topics","storage","message_html","panel","styles"].map(key => "src/"+key+".mjs"),
+    ...["index","content","artifacts","targets","composer","discussions","events","review","model","topics","storage","message_html","panel","styles"].map(key => "src/"+key+".mjs"),
     "dist/embedded-discussions.mjs"]) select.append(node("option",name));
   select.value = source;
   select.onchange = () => { source = select.value; showSource(); };
