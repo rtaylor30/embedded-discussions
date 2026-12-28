@@ -1,3 +1,4 @@
+import { paragraph, parseContent, contentText, withComponentState } from "./content.mjs";
 import { messageMetadata, mountMessage, richContent } from "./message_html.mjs";
 import { styles } from "./styles.mjs";
 
@@ -49,8 +50,16 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
   const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
   function preview(first) {
     if (!first) return "No messages yet";
-    if (first.topicId) return api.topic(first.topicId).title;
-    return (first.html ? richContent(doc, first.html).textContent : first.text || first.widget).slice(0, 140);
+    while (first.topicId) {
+      const child = api.topic(first.topicId);
+      if (child.title) return child.title;
+      if (!child.messageIds.length) return "No messages yet";
+      first = api.message(child.messageIds[0]);
+    }
+    return (contentText(first.content) || parseContent(first.content).tag).slice(0,140);
+  }
+  function firstLine(t) {
+    return preview(t.messageIds.length ? api.message(t.messageIds[0]) : null);
   }
 
   function makeRow(row, panel) {
@@ -76,21 +85,27 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
     let dispose = () => {};
     if (row.topicId) {
       const child = api.topic(row.topicId);
-      const link = button("Open " + child.title, () => {
-        api.openTopic(child.id);
-      }, "topic","ed-pointer");
+      const excerpt = firstLine(child);
+      const link = richContent(doc,row.content);
+      link.className = "ed-pointer";
+      link.dataset.message = messageMetadata(row);
+      link.title = "Open " + (child.title ?? excerpt);
+      link.setAttribute("aria-label",link.title);
+      link.onclick = () => api.openTopic(child.id);
+      link.append(icon("topic"));
       const summary = el("span");
-      summary.append(el("strong","",child.title), el("small","",preview(child.messageIds.length ? api.message(child.messageIds[0]) : null)));
+      if (child.title) summary.append(el("strong","",child.title));
+      summary.append(el(child.title ? "small" : "strong","",excerpt));
       link.append(summary,el("span","ed-count",String(child.messageIds.length)),icon("next"));
       body.append(link);
     } else {
       try {
-        dispose = mountMessage(body, row, api.renderer(row.widget), {
-          updateData: data => api.edit(row.id, { data }),
+        dispose = mountMessage(body, row, api.renderer(parseContent(row.content).tag), {
+          updateData: data => api.edit(row.id, { content:withComponentState(row.content,data) }),
           emit: (action, data) => api.emit("onRichObjectAction", { messageId: row.id, action, data })
         });
       } catch (error) {
-        body.textContent = row.text || "Could not display " + row.widget;
+        body.textContent = contentText(row.content) || "Could not display component";
         onError(error);
       }
     }
@@ -106,20 +121,23 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
     menu.append(button("React with thumbs up", () => api.react(row.id), "smile"),
       button("Create topic from message", () => {
         if (!select.checked) api.select(row.id,true);
-        panel.titleInput.focus();
+        panel.create.focus();
       }, "topic"));
     if (!row.topicId && row.author.id === api.currentUser.id) {
-      if (row.text || row.html) menu.append(button("Edit message", () => {
+      menu.append(button("Edit message", () => {
         const edit = el("form","ed-inline");
         const field = el("textarea");
         field.setAttribute("aria-label","Edit message");
-        field.value = row.html || row.text;
+        const plain = paragraph(contentText(row.content)) === row.content;
+        field.value = plain ? contentText(row.content) : row.content;
+        field.oninput = () => field.setCustomValidity("");
         field.required = true;
         const cancel = () => { edit.remove(); body.hidden = false; menu.hidden = false; };
         edit.append(field,button("Cancel",cancel),el("button","ed-primary","Save"));
         edit.onsubmit = e => {
           e.preventDefault();
-          if (field.value.trim()) api.edit(row.id,row.html ? {html:field.value} : field.value);
+          try { api.edit(row.id,plain ? field.value : {content:field.value}); }
+          catch (error) { field.setCustomValidity(error.message); field.reportValidity(); }
         };
         edit.onkeydown = e => { if (e.key === "Escape") { e.stopPropagation(); cancel(); } };
         body.hidden = menu.hidden = true;
@@ -158,22 +176,34 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       if (!panel.choosing) api.clearSelection();
       else refresh();
     }, "select");
-    header.append(back,heading,total,find,choose,resolve);
+    const rename = button("Rename topic", () => {
+      titleInput.value = api.topic(id).title ?? "";
+      editor.hidden = false;
+      titleInput.focus();
+      titleInput.select();
+    },"edit");
+    header.append(back,heading,total,rename,find,choose,resolve);
     const selection = el("form","ed-inline ed-selection");
     const count = el("span");
     const titleInput = el("input");
-    titleInput.required = true;
+    const editor = el("form","ed-inline ed-selection");
+    editor.hidden = true;
     titleInput.placeholder = "Topic title";
     titleInput.setAttribute("aria-label","Topic title");
     const cancelSelection = () => { panel.choosing = false; api.clearSelection(); };
-    selection.append(count,titleInput,el("button","ed-primary","Create topic"),button("Cancel selection",cancelSelection,"close"));
+    const create = el("button","ed-primary","Create topic");
+    selection.append(count,create,button("Cancel selection",cancelSelection,"close"));
     selection.onsubmit = e => {
       e.preventDefault();
-      const title = titleInput.value.trim();
-      if (!title) return titleInput.focus();
-      api.createTopic(title);
-      titleInput.value = "";
       panel.choosing = false;
+      api.createTopic();
+    };
+    editor.append(titleInput,el("button","ed-primary","Save"),button("Cancel rename",()=>{editor.hidden=true;},"close"));
+    editor.onsubmit = e => {
+      e.preventDefault();
+      editor.hidden = true;
+      api.renameTopic(titleInput.value);
+      rename.focus();
     };
     const list = el("div","ed-list");
     list.setAttribute("role","feed");
@@ -207,15 +237,15 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
         return;
       }
       const text = e.clipboardData?.getData("text/plain");
-      if (!text?.trimStart().startsWith("{")) return;
-      let payload;
-      try { payload = JSON.parse(text); } catch { return; }
-      if (payload?.$schema !== "looking-glass.message/v1" || !api.renderer(payload.widget)) return;
+      if (!text?.trimStart().startsWith("<")) return;
+      let parsed;
+      try { parsed = parseContent(text); } catch { return; }
+      if (!api.renderer(parsed.tag)) return;
       e.preventDefault();
-      pendingWidgets.set(id,payload);
-      field.value = field.value || payload.title || payload.widget;
+      pendingWidgets.set(id,parsed.content);
+      field.value = parsed.content;
       field.oninput();
-      api.emit("onRichObjectPaste", { widget: payload.widget });
+      api.emit("onRichObjectPaste", { content:parsed.content });
     };
     field.onkeydown = e => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); compose.requestSubmit(); }
@@ -224,7 +254,7 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       e.preventDefault();
       if (!field.value.trim()) return;
       const pending = pendingWidgets.get(id);
-      api.send(pending ? { text:field.value, widget:pending.widget, data:pending.data ?? pending } : field.value, id);
+      api.send({ content:pending === field.value ? pending : paragraph(field.value.trim()) }, id);
       pendingWidgets.delete(id);
       field.value = "";
       field.oninput();
@@ -242,13 +272,14 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       compose.append(file, button("Attach file", () => file.click(), "clip"));
     }
     compose.append(field,submit);
-    section.append(header,search,selection,list,compose);
+    section.append(header,editor,search,selection,list,compose);
     const rows = new Map();
-    const panel = { section, titleInput, list, rows, back, limit: pageSize, choosing: false };
+    const panel = { section, create, list, rows, back, limit: pageSize, choosing: false };
     search.oninput = () => { refresh(); list.scrollTop = 0; };
     section.onkeydown = e => {
       if (e.key !== "Escape") return;
-      if (!search.hidden) find.click();
+      if (!editor.hidden) { editor.hidden=true; rename.focus(); }
+      else if (!search.hidden) find.click();
       else if (!selection.hidden || panel.choosing) cancelSelection();
       else api.back();
     };
@@ -257,9 +288,11 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       const selected = new Set(state.selected);
       section.dataset.topic = id;
       section.dataset.current = String(current);
-      section.setAttribute("aria-label", t.title);
-      heading.textContent = t.title;
-      heading.title = t.title;
+      const label = t.title ?? (t.parentId ? firstLine(t) : "Discussion");
+      section.setAttribute("aria-label", label);
+      heading.textContent = heading.title = label;
+      rename.hidden = !current;
+      if (!current) editor.hidden = true;
       total.textContent = t.messageIds.length;
       back.hidden = !current || !t.parentId;
       compose.hidden = choose.hidden = resolve.hidden = !current;
@@ -273,7 +306,7 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
       const query = search.value.trim().toLowerCase();
       const keys = query ? t.messageIds.filter(key => {
         const m = api.message(key);
-        return [m.author.name,m.text,m.html,m.widget,m.topicId && api.topic(m.topicId).title].join(" ").toLowerCase().includes(query);
+        return [m.author.name,preview(m),m.topicId && firstLine(api.topic(m.topicId))].join(" ").toLowerCase().includes(query);
       }) : t.messageIds;
       const visible = keys.slice(-panel.limit);
       // Keep the opening message visible even when the child has several pages.
@@ -291,7 +324,7 @@ export function mountPanel(host, api, { pageSize = 50, onError = console.error }
         let item = rows.get(key);
         const pointer = row.topicId && api.topic(row.topicId);
         const first = pointer?.messageIds[0] && api.message(pointer.messageIds[0]);
-        const previewTitle = first?.topicId && api.topic(first.topicId).title;
+        const previewTitle = first?.topicId && preview(first);
         if (!item || item.row !== row || item.pointer !== pointer || item.first !== first ||
           item.previewTitle !== previewTitle || event?.type === "onExtensionChange") {
           if (item) { item.dispose(); item.node.remove(); }

@@ -1,3 +1,4 @@
+import { componentContent, componentState, withComponentState, contentText } from "./content.mjs";
 import { required } from "./model.mjs";
 
 /**
@@ -11,16 +12,16 @@ export function reviewTools({ audio, attachment } = {}) {
     function command(name, fn) { cleanup.push(api.registerCommand(name, fn)); }
     command("selectAnchor", (app, anchor, messageId) => app.emit("onAnchorSelect", { anchor, messageId }));
     command("selectSegment", (app, messageId, segmentId) => {
-      const segment = app.message(messageId).data.segments.find(s => s.id === segmentId);
+      const segment = componentState(app.message(messageId).content).segments.find(s => s.id === segmentId);
       if (!segment) throw new RangeError("Unknown segment");
       app.emit("onSegmentClick", { messageId, segment });
     });
     command("renameSpeaker", (app, messageId, speakerId, name) => {
-      const data = app.message(messageId).data;
+      const data = componentState(app.message(messageId).content);
       const nextName = required(name, "speaker name");
       if (!data.segments.some(s => s.speakerId === speakerId)) throw new RangeError("Unknown speaker");
       const segments = data.segments.map(s => s.speakerId === speakerId ? { ...s, speakerName: nextName } : s);
-      app.edit(messageId, { data: { ...data, segments } });
+      app.edit(messageId, { content:withComponentState(app.message(messageId).content, { ...data, segments }) });
       app.emit("onSpeakerRename", { messageId, speakerId, nextName });
     });
     if (attachment) command("attach", async (app, file) => {
@@ -54,13 +55,13 @@ export function reviewTools({ audio, attachment } = {}) {
           const data = await audio.stop();
           if (recording !== session) return;
           app.emit("onRecordingStop", { topicId, durationMs: data.durationMs });
-          const message = app.send({ widget: "voice", text:"Voice note", data }, topicId);
-          if (data.segments) app.emit("onDiarizationComplete", { topicId, message, segments: message.data.segments });
+          const message = app.send({ content:componentContent("ed-voice",data,"Voice note") }, topicId);
+          if (data.segments) app.emit("onDiarizationComplete", { topicId, message, segments: componentState(message.content).segments });
           return message;
         } finally { recording = null; }
       });
     }
-    if (!api.renderer("voice")) cleanup.push(api.registerWidget("voice", ({ root, document, data, message }) => {
+    if (!api.renderer("ed-voice")) cleanup.push(api.registerComponent("ed-voice", ({ root, document, data, message }) => {
       if (typeof data?.url === "string" && /^(https:\/\/|blob:|data:audio\/)/i.test(data.url)) {
         const player = document.createElement("audio");
         player.controls = true;
@@ -78,7 +79,7 @@ export function reviewTools({ audio, attachment } = {}) {
           root.append(btn);
         }
       }
-      if (!root.childNodes.length) root.textContent = message.text;
+      if (!root.childNodes.length) root.textContent = contentText(message.content);
     }));
     return () => {
       if (recording) { recording = null; audio.cancel(); }

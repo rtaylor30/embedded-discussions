@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import * as bundle from "../dist/embedded-discussions.mjs";
 import * as source from "../src/index.mjs";
-const { createDiscussions, InMemoryStorageAdapter, Message, TopicMessage, messageMetadata, reviewTools } = bundle;
+const { paragraph, componentContent, componentState, createDiscussions, InMemoryStorageAdapter, Message, TopicMessage, messageMetadata, reviewTools } = bundle;
 const currentUser = { id:"test", name:'Jo "Lee" & Co.' };
 const date = "2025-01-01T00:00:00.000Z";
 function setup(options = {}) {
@@ -15,12 +15,12 @@ test("build and source expose the same API without DOM globals or imports", asyn
   const code = await readFile(new URL("../dist/embedded-discussions.mjs",import.meta.url),"utf8");
   assert.doesNotMatch(code,/^\s*import\b|\bimport\s*\(/m);
   assert.deepEqual(Object.keys(bundle).sort(),Object.keys(source).sort());
-  assert.equal(source.createDiscussions().topic().title,"Discussion");
+  assert.equal(source.createDiscussions().topic().title,null);
 });
 
 test("chronological order, nonadjacent selection, ties, atomic reparenting and round trip", () => {
   const app = setup();
-  for (const id of "bcda") app.send({ id, text:id, createdAt:id === "a" ? "2024-01-01" : date });
+  for (const id of "bcda") app.send({ id, content:paragraph(id), createdAt:id === "a" ? "2024-01-01" : date });
   assert.deepEqual(app.topic().messageIds,["a","b","c","d"]);
   const original = app.message("b");
   app.select("d");
@@ -49,22 +49,22 @@ test("chronological order, nonadjacent selection, ties, atomic reparenting and r
   const restored = setup({ storage:new InMemoryStorageAdapter(data) });
   restored.openTopic(child.id);
   assert.deepEqual(restored.getState().path,app.getState().path);
-  assert.equal(restored.message("b").text,"New");
+  assert.equal(restored.message("b").content,"<p>New</p>");
   assert.deepEqual(JSON.parse(messageMetadata(restored.message("b"))).updateHistory,[date]);
   assert.equal(restored.message("b").author.name,currentUser.name);
 });
 
 test("refused commands and failed commits leave data, selection and events alone", () => {
   const app = setup();
-  app.send({id:"a",text:"ok"});
+  app.send({id:"a",content:"<p>ok</p>"});
   app.select("a");
   let count = 0;
   app.on("*", () => count++);
   const before = app.getState();
   for (const ids of [[],["a","a"],["x"]]) assert.throws(()=>app.createTopic("Topic",ids));
-  assert.throws(()=>app.createTopic(" "));
-  assert.throws(()=>app.send({id:"a", text:"no"}));
-  assert.throws(()=>app.send({createdAt:"invalid",text:"no"}));
+  assert.throws(()=>app.createTopic(123));
+  assert.throws(()=>app.send({id:"a", content:paragraph("no")}));
+  assert.throws(()=>app.send({createdAt:"invalid",content:paragraph("no")}));
   assert.throws(()=>app.storage.commit({revision:-1}));
   app.storage.commit = () => { throw new Error("Write failed"); };
   assert.throws(()=>app.createTopic("ok"),/Write failed/);
@@ -75,12 +75,12 @@ test("refused commands and failed commits leave data, selection and events alone
 test("widget data is detached, editable and immutable, with chronological history", () => {
   const app = setup();
   const data = { series:[1,2] };
-  const row = app.send({widget:"chart", html:"<strong>Chart</strong>",data});
+  const row = app.send({content:componentContent("ed-chart",data,"Chart")});
   assert.ok(row instanceof Message);
   data.series.push(3);
-  assert.deepEqual(row.data.series,[1,2]);
-  assert.throws(()=>row.data.series.push(4));
-  app.edit(row.id,{data:{series:[4]}});
+  assert.deepEqual(componentState(row.content).series,[1,2]);
+  assert.throws(()=>{ row.content = "unsafe"; });
+  app.edit(row.id,{content:componentContent("ed-chart",{series:[4]})});
   app.react(row.id);
   assert.equal(app.message(row.id).updateHistory.length,1);
   assert.equal(app.message(row.id).reactions[0].userIds[0],"test");
@@ -104,12 +104,12 @@ test("instance-local commands, nested events, error isolation, unsubscribe and d
   off(); stop();
   let disposed=0;
   app.use(api=>{
-    const remove=api.registerWidget("plot",()=>{});
+    const remove=api.registerComponent("ed-plot",()=>{});
     api.registerCommand("post",a=>a.send("post"));
     return ()=>{remove();disposed++;};
   });
   app.run("post");
-  assert.throws(()=>app.registerWidget("plot",()=>{}));
+  assert.throws(()=>app.registerComponent("ed-plot",()=>{}));
   assert.throws(()=>setup().run("post"));
   app.destroy(); app.destroy();
   assert.equal(disposed,1);
@@ -121,11 +121,11 @@ test("review event hooks and broadcasts work with injected adapters",async()=>{
   const events=[];
   const app=setup({hooks:{onChange:e=>events.push(e.type)},extensions:[reviewTools({
     audio:{start(){},cancel(){},stop:()=>({durationMs:5,segments:[{id:"s",speakerId:"u",text:"note"}]})},
-    attachment:file=>({text:file.name})
+    attachment:file=>({content:paragraph(file.name)})
   })]});
   const first=app.send("hello");
   app.createTopic("Review",[first.id]);
-  app.send({text:"copy",alsoSendToChannel:true});
+  app.send({content:paragraph("copy"),alsoSendToChannel:true});
   assert.equal(app.topic("root").messageIds.length,2);
   await app.run("attach",{name:"photo"});
   await app.run("startRecording");
@@ -147,7 +147,7 @@ test("invalid snapshots cannot introduce cycles or orphan messages",()=>{
 });
 
 test("10,000 messages, sparse pushdown and live preview record identity",()=>{
-  const messages=Array.from({length:10000},(_,i)=>({id:String(i),author:currentUser,text:"message",createdAt:date}));
+  const messages=Array.from({length:10000},(_,i)=>({id:String(i),author:currentUser,content:"<p>message</p>",createdAt:date}));
   const app=setup({seed:{messages}});
   const unchanged=app.message("99");
   const sub=app.createTopic("Sparse",["9999","12","501"]);
@@ -160,7 +160,7 @@ test("cyclic data and failed asynchronous commands are rejected before success e
   const app=setup();
   const data = {};
   data.self=data;
-  assert.throws(()=>app.send({widget:"demo",data}),/Cyclic/);
+  assert.throws(()=>app.send({content:componentContent("ed-demo",data)}),/circular/i);
   app.registerCommand("fail",async()=>{throw new Error("failed");});
   let count=0;
   app.on("onChange",()=>count++);
@@ -168,4 +168,42 @@ test("cyclic data and failed asynchronous commands are rejected before success e
   assert.equal(count,0);
   app.send("ok");
   assert.equal(count,1);
+});
+
+test("anonymous by default, first-message preview, rename and clear without moving anything",()=>{
+  const app=setup();
+  const m=app.send("1 < 2 & 3");
+  const child=app.createTopic([m.id]);
+  assert.equal(child.title,null);
+  assert.equal(child.anonymous,true);
+  assert.deepEqual(child.messageIds,[m.id]);
+  assert.equal(m.content,"<p>1 &lt; 2 &amp; 3</p>");
+  const pointer=app.message(app.topic("root").messageIds[0]);
+  assert.equal(pointer.content,'<button type="button"></button>');
+  app.renameTopic("  Math  ");
+  assert.equal(app.topic().title,"Math");
+  assert.equal(app.topic().anonymous,false);
+  app.renameTopic("");
+  assert.equal(app.topic().title,null);
+  assert.equal(app.message(m.id),m);
+});
+
+test("only one content root crosses commands, events and storage",()=>{
+  const app=setup(), before=app.getState();
+  for (const content of [null,[],{},42,"","bare","<p>unclosed","<b>x</b>extra","<p>a</p><p>b</p>",
+    "<ed-test/>","<script>bad()</script>","<i><b></i></b>"]) {
+    assert.throws(()=>app.send({content}));
+  }
+  assert.throws(()=>app.send({text:"bad"}));
+  assert.deepEqual(app.getState(),before);
+  const payload={title:'a > b & "quote" <test>',s:"é"};
+  const content=componentContent("ed-chart",payload,"Chart");
+  const m=app.send({content});
+  assert.deepEqual(componentState(m.content),payload);
+  assert.throws(()=>app.edit(m.id,{content:"<p>1</p><div>2</div>"}));
+  const old=new InMemoryStorageAdapter({messages:[{author:currentUser,createdAt:date,id:"x",text:"older"}]});
+  for (const row of [m,old.getMessage("x"),...app.storage.exportData().messages]) {
+    assert.equal(typeof row.content,"string");
+    for (const key of ["text","html","widget","data"]) assert.ok(!(key in row));
+  }
 });

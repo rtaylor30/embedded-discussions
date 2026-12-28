@@ -1,3 +1,4 @@
+import { paragraph, componentName } from "./content.mjs";
 import { Message, TopicMessage, Topic, authorOf, required, insertMessage } from "./model.mjs";
 import { partitionTopic } from "./topics.mjs";
 import { createEvents } from "./events.mjs";
@@ -10,7 +11,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   if (typeof clock !== "function" || typeof ids !== "function") throw new TypeError("Expected clock and ids functions");
   const user = authorOf(currentUser);
   const bus = createEvents(hooks, onEvent, onError);
-  const widgets = new Map(), commands = new Map(), disposers = [];
+  const components = new Map(), commands = new Map(), disposers = [];
   let path = [storage.rootId], selected = new Set(), destroyed = false, disposing = false;
   if (!Number.isInteger(storage.revision)) throw new TypeError("Missing storage.revision");
   const active = () => {
@@ -66,7 +67,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   }
   function send(input, topicId = path.at(-1)) {
     const parent = topic(topicId);
-    const raw = typeof input === "string" ? { text: input } : input;
+    const raw = typeof input === "string" ? { content: paragraph(required(input, "message")) } : input;
     const row = new Message({ ...raw, author: raw.author ?? user, createdAt: raw.createdAt ?? clock(),
       id: unique(raw.id ?? ids("message")) });
     const topics = [insertMessage(parent, row, storage)], messages = [row];
@@ -96,7 +97,8 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   }
 
   /** Partition only the current topic. Pointer moves reparent the linked topic in the same commit. */
-  function createTopic(title, messageIds = [...selected]) {
+  function createTopic(title = null, messageIds = [...selected]) {
+    if (Array.isArray(title)) { messageIds = title; title = null; }
     const parent = topic();
     const { moved, remaining, index } = partitionTopic(parent.messageIds, messageIds, id => id);
     const child = new Topic({ id: unique(ids("topic")), parentId: parent.id, title, messageIds: moved });
@@ -119,9 +121,8 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
   function edit(id, patch) {
     const row = message(id);
     if (row.topicId) throw new TypeError("Use renameTopic for a topic");
-    const changes = typeof patch === "string" ? { text: patch, html: "" } : patch;
-    const next = new Message({ ...row,
-      ...Object.fromEntries(["text","html","widget","data"].filter(k => Object.hasOwn(changes,k)).map(k => [k,changes[k]])),
+    const content = typeof patch === "string" ? paragraph(required(patch,"message")) : patch.content;
+    const next = new Message({ ...row, content,
       updateHistory: [...row.updateHistory, clock()] });
     commit({ messages: [next] });
     emit("onMessageEdit", { messageId: id, message: next });
@@ -171,7 +172,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
       return bus.on("*", event => listener(event.state, event));
     },
     hasCommand: name => commands.has(name),
-    emit, renderer: name => widgets.get(name), registerWidget: (name, view) => register(widgets, name, view),
+    emit, renderer: name => components.get(name), registerComponent: (tag, view) => register(components, componentName(tag), view),
     registerCommand: (name, fn) => register(commands, name, fn),
     run(name, ...args) {
       active();
@@ -198,7 +199,7 @@ export function createController({ storage, clock, ids, currentUser, hooks = {},
       emit("onDestroy");
       destroyed = true;
       disposers.length = 0;
-      widgets.clear();
+      components.clear();
       commands.clear();
       bus.clear();
     }

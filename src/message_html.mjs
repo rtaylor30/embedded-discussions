@@ -1,61 +1,70 @@
-/** Serialize only the envelope. Widget data and descendants stay out of attributes.
- * @param {any} message
- * @returns {string}
- */
+import { parseContent } from "./content.mjs";
+
+/** @param {any} message */
 export function messageMetadata(message) {
-  const { id, author, createdAt, updateHistory, widget, type } = message;
-  return JSON.stringify({ id, author, date: createdAt, createdAt, updateHistory, widget, type,
-    topicId: message.topicId ?? message.topic?.id });
+  const { id, author, createdAt, updateHistory, type } = message;
+  return JSON.stringify({ id, author, date:createdAt, createdAt, updateHistory, type,
+    topicId:message.topicId ?? message.topic?.id });
 }
 
-/** Rebuild a small HTML vocabulary from an inert template. Never attach parsed nodes.
- * @param {Document} doc
- * @param {string} html
- * @returns {DocumentFragment}
+/** Rebuild native HTML in an inert document. Unknown components only display their fallback.
+ * @param {Document} doc @param {string} content @param {any} [extension]
+ * @returns {HTMLElement}
  */
-export function richContent(doc, html) {
+export function richContent(doc, content, extension) {
+  const { tag } = parseContent(content);
   const template = doc.createElement("template");
-  template.innerHTML = html;
-  const result = doc.createDocumentFragment();
-  const allowed = /^(p|br|b|strong|i|em|u|s|mark|code|pre|blockquote|ul|ol|li|sub|sup|a|span)$/;
-  function copy(from, to, depth) {
-    for (const node of from.childNodes) {
-      if (node.nodeType === 3) to.append(node.data);
-      if (node.nodeType !== 1 || depth > 40) continue;
-      const tag = node.localName;
-      if (/^(script|style|iframe|object|svg|math|template)$/.test(tag)) continue;
-      if (!allowed.test(tag)) {
-        copy(node, to, depth + 1);
-        continue;
-      }
-      const el = doc.createElement(tag);
-      const href = node.getAttribute("href") || "";
-      if (tag === "a" && /^(https?:\/\/|mailto:)/i.test(href)) {
-        el.href = href;
-        el.rel = "noopener noreferrer";
-      }
-      copy(node, el, depth + 1);
-      to.append(el);
+  template.innerHTML = content.trim();
+  const source = template.content.firstElementChild;
+  if (template.content.childNodes.length !== 1 || source?.localName !== tag) {
+    throw new TypeError("Browser parsing changed the content root");
+  }
+  const custom = tag.includes("-");
+  const registry = doc.defaultView?.customElements;
+  if (custom && extension?.prototype instanceof doc.defaultView.HTMLElement) {
+    if (!registry.get(tag)) registry.define(tag,extension);
+    if (registry.get(tag) !== extension) throw new TypeError("Component already defined for " + tag);
+  } else if (custom && extension && registry?.get(tag)) {
+    throw new TypeError("Use the registered constructor for " + tag);
+  }
+  function copy(node) {
+    const name = node.localName;
+    const isComponent = name === tag && custom && extension;
+    const element = doc.createElement(name.includes("-") && !isComponent ? "span" : name);
+    for (const { name:key, value } of node.attributes) {
+      if (/^(on|style$|is$|srcdoc$|form|autofocus$|id$|name$|slot$|data-message$)/i.test(key)) continue;
+      if (key === "href" || key === "src") {
+        if (!/^(https?:\/\/|mailto:)/i.test(value)) continue;
+      } else if (!isComponent && !/^(data-|aria-|title$|lang$|dir$|alt$|datetime$|value$|min$|max$|open$|colspan$|rowspan$)/.test(key)) continue;
+      element.setAttribute(key,value);
+    }
+    if (name === "button") element.type = "button";
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) element.append(child.data);
+      if (child.nodeType === 1) element.append(copy(child));
+    }
+    return element;
+  }
+  return copy(source);
+}
+
+/** @param {HTMLElement} host @param {any} message @param {any} extension @param {Record<string,any>} context */
+export function mountMessage(host, message, extension, context) {
+  const doc = host.ownerDocument;
+  const root = richContent(doc,message.content,extension);
+  root.setAttribute("data-message",messageMetadata(message));
+  const state = root.getAttribute("data-state");
+  const options = { ...context, document:doc, root, message, data:state ? JSON.parse(state) : null };
+  let view;
+  if (extension) {
+    if (extension.prototype instanceof doc.defaultView.HTMLElement) {
+      root["discussion"] = options;
+    } else {
+      root.replaceChildren();
+      view = extension(options);
+      if (view?.el || view?.nodeType) root.append(view.el ?? view);
     }
   }
-  copy(template.content, result, 0);
-  return result;
-}
-
-/** Mount a trusted extension with a safe HTML/text fallback and explicit teardown.
- * @param {HTMLElement} root
- * @param {any} message
- * @param {any} renderer
- * @param {Record<string, any>} context
- * @returns {() => void}
- */
-export function mountMessage(root, message, renderer, context) {
-  if (renderer) {
-    const view = renderer({ ...context, document: root.ownerDocument, root, message, data: message.data });
-    if (view?.el || view?.nodeType) root.append(view.el ?? view);
-    return typeof view === "function" ? view : () => view?.destroy?.();
-  }
-  if (message.html) root.append(richContent(root.ownerDocument, message.html));
-  else root.textContent = message.text || message.widget;
-  return () => {};
+  host.append(root);
+  return typeof view === "function" ? view : () => view?.destroy?.();
 }

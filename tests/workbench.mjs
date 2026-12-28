@@ -1,4 +1,4 @@
-import { createDiscussions, InMemoryStorageAdapter } from "../dist/embedded-discussions.mjs";
+import { paragraph, componentContent, createDiscussions, InMemoryStorageAdapter } from "../dist/embedded-discussions.mjs";
 
 const byId = id => document.getElementById(id);
 const host = byId("host"), output = byId("output"), tools = byId("tools");
@@ -29,18 +29,22 @@ function chart({data,root}) {
   root.append(box);
 }
 
-function flow({data,root}) {
+class FlowDiagram extends HTMLElement {
+  connectedCallback() {
+    const { data, root } = this.discussion;
+    root.replaceChildren();
   const diagram = node("div",undefined,"flow");
   for (const step of data) {
     if (diagram.childNodes.length) diagram.append("→");
     diagram.append(node("b",step));
   }
-  root.append(diagram);
+    root.append(diagram);
+  }
 }
 
 // A command and an editable message widget share an extension lifecycle.
 function checklist(api) {
-  const offView = api.registerWidget("checklist", ({ data, root, updateData, emit }) => {
+  const offView = api.registerComponent("ed-checklist", ({ data, root, updateData, emit }) => {
     for (const [label,done] of Object.entries(data)) {
       const line = node("label"), box = node("input");
       line.style.display = "block";
@@ -55,7 +59,7 @@ function checklist(api) {
     }
   });
   const offCommand = api.registerCommand("checklist", (app, data) =>
-    app.send({ text:"Release checks", widget:"checklist", data }));
+    app.send({content:componentContent("ed-checklist",data,"Release checks")}));
   return () => { offCommand(); offView(); };
 }
 
@@ -63,17 +67,17 @@ function seed(size) {
   const messages = [];
   function add(person, text, extra = {}) {
     const n = messages.length;
-    messages.push({ id: "m" + n, author: people[person], text,
+    messages.push({ id: "m" + n, author: people[person], content:paragraph(text),
       createdAt:new Date(Date.UTC(2025, 4, 5, 14, 0) + (n-size)*60000).toISOString(), ...extra });
   }
   for (let i=0; i<size; i++) add(i%4, "Test session " + (i+1) + " · " +
     ["Invite sent","Workspace created","Walkthrough finished","Feedback recorded"][i%4]);
-  add(1,"", { html:"Morning! We’re reviewing the <strong>new onboarding flow</strong> before Friday’s launch. How did the pilot go?" });
+  add(1,"", { content:"<p>Morning! We’re reviewing the <strong>new onboarding flow</strong> before Friday’s launch. How did the pilot go?</p>" });
   add(2,"Completion is up. The shorter setup made the biggest difference.");
-  add(2,"Onboarding by cohort", {widget:"chart",data:[["Baseline",58],["Pilot A",74],["Pilot B",89]]});
+  add(2,"", {content:componentContent("ed-chart",[["Baseline",58],["Pilot A",74],["Pilot B",89]],"Onboarding by cohort")});
   add(3,"Can we get one last accessibility pass on the invite screen?");
   add(1,"The focus order should follow the same path as the visual layout.");
-  add(3,"Proposed keyboard path", {widget:"flow",data:["Email","Role","Send invite","Done"]});
+  add(3,"", {content:componentContent("ed-flow",["Email","Role","Send invite","Done"],"Keyboard path")});
   add(2,"Let's keep the success announcement in a live region.");
   add(0,"I’ll check with a screen reader and post the results here.");
   add(1,"Great. We’ll keep the pilot open until the checks are in.", {reactions:[{emoji:"👍",userIds:["sam","jo"]}]});
@@ -88,7 +92,7 @@ function load(size = 0) {
   started = performance.now();
   storage = new InMemoryStorageAdapter(seed(size));
   const key = i => "m" + (size+i);
-  api = createDiscussions({ storage, currentUser: people[0], widgets: { chart, flow },
+  api = createDiscussions({ storage, currentUser: people[0], components: { "ed-chart":chart, "ed-flow":FlowDiagram },
     extensions:[checklist], pageSize:40 });
   api.on("*", event => {
     log.unshift({ ...event, time:new Date().toLocaleTimeString() });
@@ -97,7 +101,7 @@ function load(size = 0) {
     else if (tab === "Storage") showStorage();
   });
   api.createTopic("Accessibility review",[7,5,3,6,4].map(key));
-  api.createTopic("Keyboard navigation",[key(4),key(5)]);
+  api.createTopic([key(4),key(5)]);
   api.back();
   api.run("checklist",{"Check focus order":true,"Test screen reader":false});
   api.back();
@@ -139,7 +143,7 @@ function showStorage() {
       const matches = rows.filter(r => r.id.includes(search.value));
       records.append(node("p",label + " · " + matches.length + (matches.length > 100 ? " (last 100 shown)" : "")));
       for (const row of matches.slice(-100)) {
-        records.append(record(row.title ?? row.type, row, row.id, rows === topics && row.id === api.topic().id && row.messageIds.length < 100));
+        records.append(record(row.title ?? row.type ?? "Anonymous topic", row, row.id, rows === topics && row.id === api.topic().id && row.messageIds.length < 100));
       }
     }
   }
@@ -152,7 +156,7 @@ async function showSource() {
   const select = node("select");
   select.setAttribute("aria-label","Source file");
   for (const name of ["tests/workbench.mjs","tests/workbench.html","build.mjs",
-    ...["index","discussions","events","review","model","topics","storage","message_html","panel","styles"].map(key => "src/"+key+".mjs"),
+    ...["index","content","discussions","events","review","model","topics","storage","message_html","panel","styles"].map(key => "src/"+key+".mjs"),
     "dist/embedded-discussions.mjs"]) select.append(node("option",name));
   select.value = source;
   select.onchange = () => { source = select.value; showSource(); };

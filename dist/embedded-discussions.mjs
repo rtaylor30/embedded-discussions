@@ -1,3 +1,144 @@
+// src/content.mjs
+// Shared by the headless model and the DOM adapter. Require explicit end tags
+// so the same input has one root even outside a browser.
+const nativeTags = new Set(("a abbr article aside b bdi bdo blockquote br button caption cite code col colgroup " +
+  "data dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img ins kbd li " +
+  "main mark meter nav ol p picture pre progress q s samp section small span strong sub summary sup table tbody " +
+  "td tfoot th thead time tr u ul var wbr").split(" "));
+const voidTags = new Set(["br","hr","img","col","wbr"]);
+
+/** @param {string} name */
+function componentName(name) {
+  if (!/^[a-z][a-z0-9._]*-[a-z0-9._-]+$/.test(name) ||
+    /^(annotation-xml|color-profile|font-face(?:-src|-uri|-format|-name)?|missing-glyph)$/.test(name)) {
+    throw new TypeError("Expected a custom element name");
+  }
+  return name;
+}
+
+/** @param {string} value */
+function escapeContent(value) {
+  return String(value).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;")
+    .replaceAll('"',"&quot;").replaceAll("'","&#39;");
+}
+
+/** @param {string} value */
+function paragraph(value) {
+  return "<p>" + escapeContent(value) + "</p>";
+}
+
+/** @param {string} value */
+function decodeContent(value) {
+  const named = { amp:"&", lt:"<", gt:">", quot:'"', apos:"'", nbsp:" " };
+  return value.replace(/&(amp|lt|gt|quot|apos|nbsp|#\d+|#x[0-9a-f]+);/gi, (full,key) => {
+    if (key[0] !== "#") return named[key.toLowerCase()];
+    const n = key[1].toLowerCase() === "x" ? parseInt(key.slice(2),16) : Number(key.slice(1));
+    return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "�";
+  });
+}
+
+/** Validate a single balanced element, including its nested markup and quoted attributes.
+ * @param {string} input
+ */
+function parseContent(input) {
+  const invalid = () => new TypeError("content must be a single HTML root element");
+  if (typeof input !== "string") throw invalid();
+  const content = input.trim();
+  const stack = [];
+  const open = /<([a-z][a-z0-9._-]*)(?=[\s/>])/iy;
+  const close = /<\/([a-z][a-z0-9._-]*)\s*>/iy;
+  const attr = /\s+([a-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/iy;
+  const end = /\s*(\/?)>/y;
+  let i = 0, tag = "", text = "", start = 0;
+  const attributes = new Map();
+  while (i < content.length) {
+    if (!stack.length && i) throw invalid();
+    if (content[i] !== "<") {
+      const next = content.indexOf("<",i);
+      if (next < 0 || !stack.length) throw invalid();
+      text += content.slice(i,next);
+      i = next;
+      continue;
+    }
+    close.lastIndex = i;
+    const closing = close.exec(content);
+    if (closing) {
+      if (stack.pop() !== closing[1].toLowerCase()) throw invalid();
+      i = close.lastIndex;
+      continue;
+    }
+    open.lastIndex = i;
+    const match = open.exec(content);
+    if (!match || stack.length >= 64) throw invalid();
+    const name = match[1].toLowerCase();
+    if (!nativeTags.has(name)) {
+      if (stack.length) throw invalid();
+      componentName(name);
+    }
+    i = open.lastIndex;
+    for (;;) {
+      attr.lastIndex = i;
+      const field = attr.exec(content);
+      if (!field) break;
+      if (!tag) {
+        const key = field[1].toLowerCase();
+        if (attributes.has(key)) throw invalid();
+        attributes.set(key,decodeContent(field[2] ?? field[3] ?? field[4] ?? ""));
+      }
+      i = attr.lastIndex;
+    }
+    end.lastIndex = i;
+    const ending = end.exec(content);
+    if (!ending || (ending[1] && !voidTags.has(name))) throw invalid();
+    i = end.lastIndex;
+    if (!tag) { tag = name; start = i; }
+    if (!voidTags.has(name)) stack.push(name);
+    else if (name === "br") text += "\n";
+  }
+  if (!tag || stack.length) throw invalid();
+  return { content, tag, attributes, start, text:decodeContent(text) };
+}
+
+/** @param {string} content */
+function contentText(content) {
+  return parseContent(content).text;
+}
+
+/** @param {string} tag @param {any} state @param {string} [fallback] */
+function componentContent(tag, state, fallback = "") {
+  return withComponentState("<" + componentName(tag) + ">" + escapeContent(fallback) + "</" + tag + ">",state);
+}
+
+/** @param {string} content @param {any} state */
+function withComponentState(content, state) {
+  const parsed = parseContent(content);
+  const tag = componentName(parsed.tag);
+  const json = JSON.stringify(state);
+  if (json === undefined) throw new TypeError("Expected JSON state");
+  parsed.attributes.set("data-state",json);
+  const attrs = [...parsed.attributes].map(([key,value]) => " " + key + '="' + escapeContent(value) + '"').join("");
+  return "<" + tag + attrs + ">" + parsed.content.slice(parsed.start);
+}
+
+/** @param {string} content */
+function componentState(content) {
+  return JSON.parse(parseContent(content).attributes.get("data-state") ?? "null");
+}
+
+/** Convert legacy records once at the input boundary. @param {any} raw */
+function migrateContent(raw) {
+  if (raw.content !== undefined) return parseContent(raw.content).content;
+  if (raw.widget) {
+    const tag = raw.widget.includes("-") ? raw.widget : "ed-" + raw.widget;
+    return componentContent(tag,raw.data ?? null,raw.text || "");
+  }
+  if (raw.html) return parseContent("<div>" + raw.html + "</div>").content;
+  if (raw.text?.trim()) return paragraph(raw.text.trim());
+  if (raw.topic || raw.topicId) return '<button type="button"></button>';
+  if (raw.attachments?.length || raw.audioSegments?.length || raw.richObject) return "<div></div>";
+  throw new TypeError("Missing message content");
+}
+
 // src/model.mjs
 function required(value, field) {
   if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected " + field);
@@ -9,51 +150,31 @@ function timestamp(date) {
   return new Date(date).toISOString();
 }
 
-// Copy values at the boundary. Never freeze an object belonging to the host.
-function immutable(value, ancestors = new Set()) {
-  if (value === null || typeof value === "string" || typeof value === "boolean" || Number.isFinite(value)) return value;
-  if (ancestors.has(value)) throw new TypeError("Cyclic widget data");
-  ancestors.add(value);
-  try {
-    if (Array.isArray(value)) return Object.freeze(value.map(item => immutable(item, ancestors)));
-    if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-      return Object.freeze(Object.fromEntries(Object.entries(value).map(([key,item]) => [key,immutable(item, ancestors)])));
-    }
-  } finally { ancestors.delete(value); }
-  throw new TypeError("Expected JSON data");
-}
-
 function authorOf(user) {
   return Object.freeze({ id: required(user?.id, "author.id"), name: required(user.name, "author.name") });
 }
 
-/** A message carries an HTML body or plain text fallback and optional widget state. */
+/** Every message owns exactly one serialized HTML element. */
 class Message {
   constructor(raw) {
     this.id = required(raw.id, "message ID");
     this.author = authorOf(raw.author);
     this.createdAt = timestamp(raw.createdAt);
     this.updateHistory = Object.freeze((raw.updateHistory ?? []).map(timestamp));
-    this.text = String(raw.text ?? "").trim();
-    this.html = String(raw.html ?? "").trim();
-    this.widget = String(raw.widget ?? "").trim();
-    this.data = immutable(raw.data ?? null);
+    this.content = parseContent(raw.content).content;
     this.reactions = Object.freeze((raw.reactions ?? []).map(r => Object.freeze({
       emoji: required(r.emoji, "emoji"),
       userIds: Object.freeze([...new Set(r.userIds.map(id => required(id, "user ID")))])
     })));
     this.type = "Message";
-    if (new.target === Message) {
-      if (!this.text && !this.html && !this.widget) throw new TypeError("Empty message");
-      Object.freeze(this);
-    }
+    if (new.target === Message) Object.freeze(this);
   }
 }
 
 /** Previews resolve the first message at read time, never copy the conversation. */
 class TopicMessage extends Message {
   constructor(raw) {
-    super(raw);
+    super({ ...raw, content: '<button type="button"></button>' });
     this.type = "TopicMessage";
     this.topicId = required(raw.topicId, "child topic ID");
     Object.freeze(this);
@@ -64,7 +185,9 @@ class Topic {
   constructor({ id, title, parentId = null, messageIds = [], resolved = false }) {
     this.id = required(id, "topic ID");
     this.parentId = parentId === null ? null : required(parentId, "parent ID");
-    this.title = required(title, "title");
+    if (title != null && typeof title !== "string") throw new TypeError("Invalid topic title");
+    this.title = title?.trim() || null;
+    this.anonymous = this.title === null;
     this.messageIds = Object.freeze([...messageIds]);
     this.resolved = Boolean(resolved);
     Object.freeze(this);
@@ -100,16 +223,16 @@ function reviewTools({ audio, attachment } = {}) {
     function command(name, fn) { cleanup.push(api.registerCommand(name, fn)); }
     command("selectAnchor", (app, anchor, messageId) => app.emit("onAnchorSelect", { anchor, messageId }));
     command("selectSegment", (app, messageId, segmentId) => {
-      const segment = app.message(messageId).data.segments.find(s => s.id === segmentId);
+      const segment = componentState(app.message(messageId).content).segments.find(s => s.id === segmentId);
       if (!segment) throw new RangeError("Unknown segment");
       app.emit("onSegmentClick", { messageId, segment });
     });
     command("renameSpeaker", (app, messageId, speakerId, name) => {
-      const data = app.message(messageId).data;
+      const data = componentState(app.message(messageId).content);
       const nextName = required(name, "speaker name");
       if (!data.segments.some(s => s.speakerId === speakerId)) throw new RangeError("Unknown speaker");
       const segments = data.segments.map(s => s.speakerId === speakerId ? { ...s, speakerName: nextName } : s);
-      app.edit(messageId, { data: { ...data, segments } });
+      app.edit(messageId, { content:withComponentState(app.message(messageId).content, { ...data, segments }) });
       app.emit("onSpeakerRename", { messageId, speakerId, nextName });
     });
     if (attachment) command("attach", async (app, file) => {
@@ -143,13 +266,13 @@ function reviewTools({ audio, attachment } = {}) {
           const data = await audio.stop();
           if (recording !== session) return;
           app.emit("onRecordingStop", { topicId, durationMs: data.durationMs });
-          const message = app.send({ widget: "voice", text:"Voice note", data }, topicId);
-          if (data.segments) app.emit("onDiarizationComplete", { topicId, message, segments: message.data.segments });
+          const message = app.send({ content:componentContent("ed-voice",data,"Voice note") }, topicId);
+          if (data.segments) app.emit("onDiarizationComplete", { topicId, message, segments: componentState(message.content).segments });
           return message;
         } finally { recording = null; }
       });
     }
-    if (!api.renderer("voice")) cleanup.push(api.registerWidget("voice", ({ root, document, data, message }) => {
+    if (!api.renderer("ed-voice")) cleanup.push(api.registerComponent("ed-voice", ({ root, document, data, message }) => {
       if (typeof data?.url === "string" && /^(https:\/\/|blob:|data:audio\/)/i.test(data.url)) {
         const player = document.createElement("audio");
         player.controls = true;
@@ -167,7 +290,7 @@ function reviewTools({ audio, attachment } = {}) {
           root.append(btn);
         }
       }
-      if (!root.childNodes.length) root.textContent = message.text;
+      if (!root.childNodes.length) root.textContent = contentText(message.content);
     }));
     return () => {
       if (recording) { recording = null; audio.cancel(); }
@@ -186,8 +309,8 @@ class InMemoryStorageAdapter {
 
   /** Supply a single seed topic with messages or a snapshot from exportData(). */
   constructor(seed = {}) {
-    const { id = "root", title = "Discussion", messages = [], topics, rootId = id } = seed;
-    const rows = messages.map(m => m.type === "TopicMessage" ? new TopicMessage(m) : new Message(m));
+    const { id = "root", title = null, messages = [], topics, rootId = id } = seed;
+    const rows = messages.map(m => m.type === "TopicMessage" ? new TopicMessage(m) : new Message(m.content === undefined ? { ...m, content:migrateContent(m) } : m));
     const groups = topics ?? [{ id, title, messageIds: orderedIds(rows) }];
     for (const row of rows) {
       if (this.#messages.has(row.id)) throw new RangeError("Duplicate message ID");
@@ -310,7 +433,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   if (typeof clock !== "function" || typeof ids !== "function") throw new TypeError("Expected clock and ids functions");
   const user = authorOf(currentUser);
   const bus = createEvents(hooks, onEvent, onError);
-  const widgets = new Map(), commands = new Map(), disposers = [];
+  const components = new Map(), commands = new Map(), disposers = [];
   let path = [storage.rootId], selected = new Set(), destroyed = false, disposing = false;
   if (!Number.isInteger(storage.revision)) throw new TypeError("Missing storage.revision");
   const active = () => {
@@ -366,7 +489,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   }
   function send(input, topicId = path.at(-1)) {
     const parent = topic(topicId);
-    const raw = typeof input === "string" ? { text: input } : input;
+    const raw = typeof input === "string" ? { content: paragraph(required(input, "message")) } : input;
     const row = new Message({ ...raw, author: raw.author ?? user, createdAt: raw.createdAt ?? clock(),
       id: unique(raw.id ?? ids("message")) });
     const topics = [insertMessage(parent, row, storage)], messages = [row];
@@ -396,7 +519,8 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   }
 
   /** Partition only the current topic. Pointer moves reparent the linked topic in the same commit. */
-  function createTopic(title, messageIds = [...selected]) {
+  function createTopic(title = null, messageIds = [...selected]) {
+    if (Array.isArray(title)) { messageIds = title; title = null; }
     const parent = topic();
     const { moved, remaining, index } = partitionTopic(parent.messageIds, messageIds, id => id);
     const child = new Topic({ id: unique(ids("topic")), parentId: parent.id, title, messageIds: moved });
@@ -419,9 +543,8 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
   function edit(id, patch) {
     const row = message(id);
     if (row.topicId) throw new TypeError("Use renameTopic for a topic");
-    const changes = typeof patch === "string" ? { text: patch, html: "" } : patch;
-    const next = new Message({ ...row,
-      ...Object.fromEntries(["text","html","widget","data"].filter(k => Object.hasOwn(changes,k)).map(k => [k,changes[k]])),
+    const content = typeof patch === "string" ? paragraph(required(patch,"message")) : patch.content;
+    const next = new Message({ ...row, content,
       updateHistory: [...row.updateHistory, clock()] });
     commit({ messages: [next] });
     emit("onMessageEdit", { messageId: id, message: next });
@@ -471,7 +594,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
       return bus.on("*", event => listener(event.state, event));
     },
     hasCommand: name => commands.has(name),
-    emit, renderer: name => widgets.get(name), registerWidget: (name, view) => register(widgets, name, view),
+    emit, renderer: name => components.get(name), registerComponent: (tag, view) => register(components, componentName(tag), view),
     registerCommand: (name, fn) => register(commands, name, fn),
     run(name, ...args) {
       active();
@@ -498,7 +621,7 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
       emit("onDestroy");
       destroyed = true;
       disposers.length = 0;
-      widgets.clear();
+      components.clear();
       commands.clear();
       bus.clear();
     }
@@ -507,66 +630,73 @@ function createController({ storage, clock, ids, currentUser, hooks = {}, onEven
 }
 
 // src/message_html.mjs
-/** Serialize only the envelope. Widget data and descendants stay out of attributes.
- * @param {any} message
- * @returns {string}
- */
+/** @param {any} message */
 function messageMetadata(message) {
-  const { id, author, createdAt, updateHistory, widget, type } = message;
-  return JSON.stringify({ id, author, date: createdAt, createdAt, updateHistory, widget, type,
-    topicId: message.topicId ?? message.topic?.id });
+  const { id, author, createdAt, updateHistory, type } = message;
+  return JSON.stringify({ id, author, date:createdAt, createdAt, updateHistory, type,
+    topicId:message.topicId ?? message.topic?.id });
 }
 
-/** Rebuild a small HTML vocabulary from an inert template. Never attach parsed nodes.
- * @param {Document} doc
- * @param {string} html
- * @returns {DocumentFragment}
+/** Rebuild native HTML in an inert document. Unknown components only display their fallback.
+ * @param {Document} doc @param {string} content @param {any} [extension]
+ * @returns {HTMLElement}
  */
-function richContent(doc, html) {
+function richContent(doc, content, extension) {
+  const { tag } = parseContent(content);
   const template = doc.createElement("template");
-  template.innerHTML = html;
-  const result = doc.createDocumentFragment();
-  const allowed = /^(p|br|b|strong|i|em|u|s|mark|code|pre|blockquote|ul|ol|li|sub|sup|a|span)$/;
-  function copy(from, to, depth) {
-    for (const node of from.childNodes) {
-      if (node.nodeType === 3) to.append(node.data);
-      if (node.nodeType !== 1 || depth > 40) continue;
-      const tag = node.localName;
-      if (/^(script|style|iframe|object|svg|math|template)$/.test(tag)) continue;
-      if (!allowed.test(tag)) {
-        copy(node, to, depth + 1);
-        continue;
-      }
-      const el = doc.createElement(tag);
-      const href = node.getAttribute("href") || "";
-      if (tag === "a" && /^(https?:\/\/|mailto:)/i.test(href)) {
-        el.href = href;
-        el.rel = "noopener noreferrer";
-      }
-      copy(node, el, depth + 1);
-      to.append(el);
+  template.innerHTML = content.trim();
+  const source = template.content.firstElementChild;
+  if (template.content.childNodes.length !== 1 || source?.localName !== tag) {
+    throw new TypeError("Browser parsing changed the content root");
+  }
+  const custom = tag.includes("-");
+  const registry = doc.defaultView?.customElements;
+  if (custom && extension?.prototype instanceof doc.defaultView.HTMLElement) {
+    if (!registry.get(tag)) registry.define(tag,extension);
+    if (registry.get(tag) !== extension) throw new TypeError("Component already defined for " + tag);
+  } else if (custom && extension && registry?.get(tag)) {
+    throw new TypeError("Use the registered constructor for " + tag);
+  }
+  function copy(node) {
+    const name = node.localName;
+    const isComponent = name === tag && custom && extension;
+    const element = doc.createElement(name.includes("-") && !isComponent ? "span" : name);
+    for (const { name:key, value } of node.attributes) {
+      if (/^(on|style$|is$|srcdoc$|form|autofocus$|id$|name$|slot$|data-message$)/i.test(key)) continue;
+      if (key === "href" || key === "src") {
+        if (!/^(https?:\/\/|mailto:)/i.test(value)) continue;
+      } else if (!isComponent && !/^(data-|aria-|title$|lang$|dir$|alt$|datetime$|value$|min$|max$|open$|colspan$|rowspan$)/.test(key)) continue;
+      element.setAttribute(key,value);
+    }
+    if (name === "button") element.type = "button";
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) element.append(child.data);
+      if (child.nodeType === 1) element.append(copy(child));
+    }
+    return element;
+  }
+  return copy(source);
+}
+
+/** @param {HTMLElement} host @param {any} message @param {any} extension @param {Record<string,any>} context */
+function mountMessage(host, message, extension, context) {
+  const doc = host.ownerDocument;
+  const root = richContent(doc,message.content,extension);
+  root.setAttribute("data-message",messageMetadata(message));
+  const state = root.getAttribute("data-state");
+  const options = { ...context, document:doc, root, message, data:state ? JSON.parse(state) : null };
+  let view;
+  if (extension) {
+    if (extension.prototype instanceof doc.defaultView.HTMLElement) {
+      root["discussion"] = options;
+    } else {
+      root.replaceChildren();
+      view = extension(options);
+      if (view?.el || view?.nodeType) root.append(view.el ?? view);
     }
   }
-  copy(template.content, result, 0);
-  return result;
-}
-
-/** Mount a trusted extension with a safe HTML/text fallback and explicit teardown.
- * @param {HTMLElement} root
- * @param {any} message
- * @param {any} renderer
- * @param {Record<string, any>} context
- * @returns {() => void}
- */
-function mountMessage(root, message, renderer, context) {
-  if (renderer) {
-    const view = renderer({ ...context, document: root.ownerDocument, root, message, data: message.data });
-    if (view?.el || view?.nodeType) root.append(view.el ?? view);
-    return typeof view === "function" ? view : () => view?.destroy?.();
-  }
-  if (message.html) root.append(richContent(root.ownerDocument, message.html));
-  else root.textContent = message.text || message.widget;
-  return () => {};
+  host.append(root);
+  return typeof view === "function" ? view : () => view?.destroy?.();
 }
 
 // src/styles.mjs
@@ -700,8 +830,16 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
   const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
   function preview(first) {
     if (!first) return "No messages yet";
-    if (first.topicId) return api.topic(first.topicId).title;
-    return (first.html ? richContent(doc, first.html).textContent : first.text || first.widget).slice(0, 140);
+    while (first.topicId) {
+      const child = api.topic(first.topicId);
+      if (child.title) return child.title;
+      if (!child.messageIds.length) return "No messages yet";
+      first = api.message(child.messageIds[0]);
+    }
+    return (contentText(first.content) || parseContent(first.content).tag).slice(0,140);
+  }
+  function firstLine(t) {
+    return preview(t.messageIds.length ? api.message(t.messageIds[0]) : null);
   }
 
   function makeRow(row, panel) {
@@ -727,21 +865,27 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
     let dispose = () => {};
     if (row.topicId) {
       const child = api.topic(row.topicId);
-      const link = button("Open " + child.title, () => {
-        api.openTopic(child.id);
-      }, "topic","ed-pointer");
+      const excerpt = firstLine(child);
+      const link = richContent(doc,row.content);
+      link.className = "ed-pointer";
+      link.dataset.message = messageMetadata(row);
+      link.title = "Open " + (child.title ?? excerpt);
+      link.setAttribute("aria-label",link.title);
+      link.onclick = () => api.openTopic(child.id);
+      link.append(icon("topic"));
       const summary = el("span");
-      summary.append(el("strong","",child.title), el("small","",preview(child.messageIds.length ? api.message(child.messageIds[0]) : null)));
+      if (child.title) summary.append(el("strong","",child.title));
+      summary.append(el(child.title ? "small" : "strong","",excerpt));
       link.append(summary,el("span","ed-count",String(child.messageIds.length)),icon("next"));
       body.append(link);
     } else {
       try {
-        dispose = mountMessage(body, row, api.renderer(row.widget), {
-          updateData: data => api.edit(row.id, { data }),
+        dispose = mountMessage(body, row, api.renderer(parseContent(row.content).tag), {
+          updateData: data => api.edit(row.id, { content:withComponentState(row.content,data) }),
           emit: (action, data) => api.emit("onRichObjectAction", { messageId: row.id, action, data })
         });
       } catch (error) {
-        body.textContent = row.text || "Could not display " + row.widget;
+        body.textContent = contentText(row.content) || "Could not display component";
         onError(error);
       }
     }
@@ -757,20 +901,23 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
     menu.append(button("React with thumbs up", () => api.react(row.id), "smile"),
       button("Create topic from message", () => {
         if (!select.checked) api.select(row.id,true);
-        panel.titleInput.focus();
+        panel.create.focus();
       }, "topic"));
     if (!row.topicId && row.author.id === api.currentUser.id) {
-      if (row.text || row.html) menu.append(button("Edit message", () => {
+      menu.append(button("Edit message", () => {
         const edit = el("form","ed-inline");
         const field = el("textarea");
         field.setAttribute("aria-label","Edit message");
-        field.value = row.html || row.text;
+        const plain = paragraph(contentText(row.content)) === row.content;
+        field.value = plain ? contentText(row.content) : row.content;
+        field.oninput = () => field.setCustomValidity("");
         field.required = true;
         const cancel = () => { edit.remove(); body.hidden = false; menu.hidden = false; };
         edit.append(field,button("Cancel",cancel),el("button","ed-primary","Save"));
         edit.onsubmit = e => {
           e.preventDefault();
-          if (field.value.trim()) api.edit(row.id,row.html ? {html:field.value} : field.value);
+          try { api.edit(row.id,plain ? field.value : {content:field.value}); }
+          catch (error) { field.setCustomValidity(error.message); field.reportValidity(); }
         };
         edit.onkeydown = e => { if (e.key === "Escape") { e.stopPropagation(); cancel(); } };
         body.hidden = menu.hidden = true;
@@ -809,22 +956,34 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       if (!panel.choosing) api.clearSelection();
       else refresh();
     }, "select");
-    header.append(back,heading,total,find,choose,resolve);
+    const rename = button("Rename topic", () => {
+      titleInput.value = api.topic(id).title ?? "";
+      editor.hidden = false;
+      titleInput.focus();
+      titleInput.select();
+    },"edit");
+    header.append(back,heading,total,rename,find,choose,resolve);
     const selection = el("form","ed-inline ed-selection");
     const count = el("span");
     const titleInput = el("input");
-    titleInput.required = true;
+    const editor = el("form","ed-inline ed-selection");
+    editor.hidden = true;
     titleInput.placeholder = "Topic title";
     titleInput.setAttribute("aria-label","Topic title");
     const cancelSelection = () => { panel.choosing = false; api.clearSelection(); };
-    selection.append(count,titleInput,el("button","ed-primary","Create topic"),button("Cancel selection",cancelSelection,"close"));
+    const create = el("button","ed-primary","Create topic");
+    selection.append(count,create,button("Cancel selection",cancelSelection,"close"));
     selection.onsubmit = e => {
       e.preventDefault();
-      const title = titleInput.value.trim();
-      if (!title) return titleInput.focus();
-      api.createTopic(title);
-      titleInput.value = "";
       panel.choosing = false;
+      api.createTopic();
+    };
+    editor.append(titleInput,el("button","ed-primary","Save"),button("Cancel rename",()=>{editor.hidden=true;},"close"));
+    editor.onsubmit = e => {
+      e.preventDefault();
+      editor.hidden = true;
+      api.renameTopic(titleInput.value);
+      rename.focus();
     };
     const list = el("div","ed-list");
     list.setAttribute("role","feed");
@@ -858,15 +1017,15 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
         return;
       }
       const text = e.clipboardData?.getData("text/plain");
-      if (!text?.trimStart().startsWith("{")) return;
-      let payload;
-      try { payload = JSON.parse(text); } catch { return; }
-      if (payload?.$schema !== "looking-glass.message/v1" || !api.renderer(payload.widget)) return;
+      if (!text?.trimStart().startsWith("<")) return;
+      let parsed;
+      try { parsed = parseContent(text); } catch { return; }
+      if (!api.renderer(parsed.tag)) return;
       e.preventDefault();
-      pendingWidgets.set(id,payload);
-      field.value = field.value || payload.title || payload.widget;
+      pendingWidgets.set(id,parsed.content);
+      field.value = parsed.content;
       field.oninput();
-      api.emit("onRichObjectPaste", { widget: payload.widget });
+      api.emit("onRichObjectPaste", { content:parsed.content });
     };
     field.onkeydown = e => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); compose.requestSubmit(); }
@@ -875,7 +1034,7 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       e.preventDefault();
       if (!field.value.trim()) return;
       const pending = pendingWidgets.get(id);
-      api.send(pending ? { text:field.value, widget:pending.widget, data:pending.data ?? pending } : field.value, id);
+      api.send({ content:pending === field.value ? pending : paragraph(field.value.trim()) }, id);
       pendingWidgets.delete(id);
       field.value = "";
       field.oninput();
@@ -893,13 +1052,14 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       compose.append(file, button("Attach file", () => file.click(), "clip"));
     }
     compose.append(field,submit);
-    section.append(header,search,selection,list,compose);
+    section.append(header,editor,search,selection,list,compose);
     const rows = new Map();
-    const panel = { section, titleInput, list, rows, back, limit: pageSize, choosing: false };
+    const panel = { section, create, list, rows, back, limit: pageSize, choosing: false };
     search.oninput = () => { refresh(); list.scrollTop = 0; };
     section.onkeydown = e => {
       if (e.key !== "Escape") return;
-      if (!search.hidden) find.click();
+      if (!editor.hidden) { editor.hidden=true; rename.focus(); }
+      else if (!search.hidden) find.click();
       else if (!selection.hidden || panel.choosing) cancelSelection();
       else api.back();
     };
@@ -908,9 +1068,11 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       const selected = new Set(state.selected);
       section.dataset.topic = id;
       section.dataset.current = String(current);
-      section.setAttribute("aria-label", t.title);
-      heading.textContent = t.title;
-      heading.title = t.title;
+      const label = t.title ?? (t.parentId ? firstLine(t) : "Discussion");
+      section.setAttribute("aria-label", label);
+      heading.textContent = heading.title = label;
+      rename.hidden = !current;
+      if (!current) editor.hidden = true;
       total.textContent = t.messageIds.length;
       back.hidden = !current || !t.parentId;
       compose.hidden = choose.hidden = resolve.hidden = !current;
@@ -924,7 +1086,7 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
       const query = search.value.trim().toLowerCase();
       const keys = query ? t.messageIds.filter(key => {
         const m = api.message(key);
-        return [m.author.name,m.text,m.html,m.widget,m.topicId && api.topic(m.topicId).title].join(" ").toLowerCase().includes(query);
+        return [m.author.name,preview(m),m.topicId && firstLine(api.topic(m.topicId))].join(" ").toLowerCase().includes(query);
       }) : t.messageIds;
       const visible = keys.slice(-panel.limit);
       // Keep the opening message visible even when the child has several pages.
@@ -942,7 +1104,7 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
         let item = rows.get(key);
         const pointer = row.topicId && api.topic(row.topicId);
         const first = pointer?.messageIds[0] && api.message(pointer.messageIds[0]);
-        const previewTitle = first?.topicId && api.topic(first.topicId).title;
+        const previewTitle = first?.topicId && preview(first);
         if (!item || item.row !== row || item.pointer !== pointer || item.first !== first ||
           item.previewTitle !== previewTitle || event?.type === "onExtensionChange") {
           if (item) { item.dispose(); item.node.remove(); }
@@ -1007,6 +1169,7 @@ function mountPanel(host, api, { pageSize = 50, onError = console.error } = {}) 
 // src/index.mjs
 export { InMemoryStorageAdapter, reviewTools };
 export { Message, TopicMessage, Topic };
+export { paragraph, componentContent, componentState, contentText, parseContent };
 export { messageMetadata, richContent };
 
 /** Create a headless discussion. Mounting is optional and has no global side effects. */
@@ -1028,7 +1191,7 @@ export function createDiscussions(options = {}) {
     return api;
   };
   api.destroy = () => { unmount?.(); unmount = null; destroy(); };
-  for (const [name, renderer] of Object.entries(options.widgets ?? {})) api.registerWidget(name, renderer);
+  for (const [name, renderer] of Object.entries(options.components ?? {})) api.registerComponent(name, renderer);
   for (const install of options.extensions ?? []) api.use(install);
   return Object.freeze(api);
 }
