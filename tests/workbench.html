@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Embedded Discussions · Workbench</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#f3f5f9; color:#19263c; font:14px/1.45 system-ui,sans-serif }
+main { width:min(1530px,100%); margin:auto; padding:0 clamp(12px,3vw,56px) 24px }
+#top,#top div,.tabs,.tools,.stats,#intro { display:flex; align-items:center; gap:10px }
+#top { padding:22px 0; flex-wrap:wrap; justify-content:space-between }
+#top h1 { display:flex; align-items:center; gap:10px; font-size:20px; margin:0; letter-spacing:-.04em }
+#top h1 span { color:#65738b; font-size:14px; border-left:1px solid #cdd4e1; padding-left:13px; margin-left:3px; font-weight:500; letter-spacing:0 }
+#top svg { width:34px; height:34px }
+#top button,#inspect button,#inspect select { border:1px solid #d6ddea; border-radius:7px; background:white; font:600 13px system-ui; padding:9px 13px; color:#32445f; cursor:pointer }
+#top button:hover { color:#2855cc; border-color:#96aef1 }
+#intro { font-size:13px; color:#4a5e80; padding:0 0 16px; flex-wrap:wrap }
+#intro strong { font-weight:600 }
+#intro .stats { margin-left:auto; gap:6px; font-variant-numeric:tabular-nums }
+#grid { display:grid; grid-template-columns:minmax(0,1.93fr) minmax(340px,1fr); gap:18px; height:max(650px,calc(100dvh - 145px)) }
+#host,#inspect { border-radius:15px; overflow:hidden; box-shadow:0 3px 10px #39517d08,0 1px 2px #39517d0a; min-height:0 }
+#host { border:1px solid #d9e0ea }
+#inspect { background:#131d31; color:#c5d0e2; display:flex; flex-direction:column }
+.tabs { border-bottom:1px solid #344056; gap:16px; padding:0 18px; background:#1b273d }
+#inspect button,#inspect select { background:none; border:none; color:#acbbd2; padding:8px 4px; font-size:13px }
+#inspect .tabs button { padding:21px 3px 19px; border-radius:0; border-bottom:3px solid transparent }
+#inspect .tabs button[aria-pressed=true] { color:white; border-color:#87aaff }
+#inspect button:hover { color:white }
+#inspect select { border:1px solid #394965; max-width:100%; background:#1b273d; color:#e3eaff; padding:7px }
+.tools { justify-content:space-between; padding:11px 18px; border-bottom:1px solid #29354a; font-size:12px }
+.live:before { content:""; display:inline-block; width:7px; height:7px; background:#50deaf; border-radius:50%; margin-right:9px }
+#output { overflow:auto; scrollbar-width:thin; scrollbar-color:#485977 transparent; flex:1 }
+#output pre, #output summary { margin:0; font:12px/1.65 ui-monospace,monospace }
+#output pre { white-space:pre-wrap; overflow-wrap:anywhere; padding:14px 18px; color:#b8c7e2 }
+#output summary { padding:13px 18px; color:#93b9ff; cursor:pointer; overflow-wrap:anywhere }
+#output summary span { float:right; color:#a7b6d1; font-size:11px }
+#output details { border-bottom:1px solid #273349 }
+#output details[open] { background:#19253b }
+#output details[open] summary { color:#82e2c8 }
+#output details pre { padding-top:0 }
+#output p { padding:8px 18px; color:#b8c7e2 }
+.chart { margin-top:8px; background:#f7f9fd; border:1px solid #e2e9f3; padding:12px 16px; border-radius:10px; max-width:520px; font-size:12px }
+.chart b { font-size:13px; color:#213451 }
+.chart div { display:grid; grid-template-columns:72px 1fr 40px; align-items:center; margin-top:7px; gap:8px }
+.chart i { background:#dfe8fb; border-radius:4px; height:9px; overflow:hidden }
+.chart i span { display:block; height:100%; border-radius:4px; background:#4775dd }
+.chart div:last-child i span { background:#16957c }
+.chart em { font-style:normal; text-align:right; font-weight:600 }
+.flow { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px 0 }
+.flow b { color:#244892; background:#ebf1ff; padding:8px; border-radius:6px; font-size:12px }
+@media(max-width:1040px) { #grid { grid-template-columns:1fr; height:auto; grid-template-rows:max(560px,74dvh) 480px } #intro .stats { margin-left:0 } }
+@media(max-width:520px) { #top { padding:14px 0 } #top h1 { font-size:17px } #top h1 span { font-size:12px } #intro { font-size:12px } }
+</style>
+</head>
+<body>
+<main>
+<header id="top">
+<h1><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#2958cd"/><g fill="none" stroke="white" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M9 10h18v13h-9l-6 5v-5H9z"/><path d="M14 15h8m-8 4h5"/></g></svg>Embedded Discussions <span>Workbench</span></h1>
+<div><button id="stress">Load 10,000 messages</button><button id="reset">↻ &nbsp;Reset</button></div>
+</header>
+<div id="intro"><span><strong>Try it out</strong> &nbsp; Select any messages to create a topic, or open a blue preview.</span><span class="stats" id="stats" aria-live="polite"></span></div>
+<div id="grid">
+<div id="host"></div>
+<aside id="inspect" aria-label="Inspector">
+<nav class="tabs" aria-label="Inspector views"><button aria-pressed="true">Events</button><button aria-pressed="false">Storage</button><button aria-pressed="false">Source</button></nav>
+<div class="tools" id="tools"></div>
+<div id="output"></div>
+</aside>
+</div>
+</main>
+<script type="module" src="./workbench.mjs"></script>
+</body></html>

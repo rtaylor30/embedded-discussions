@@ -1,0 +1,171 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import * as bundle from "../dist/embedded-discussions.mjs";
+import * as source from "../src/index.mjs";
+const { createDiscussions, InMemoryStorageAdapter, Message, TopicMessage, messageMetadata, reviewTools } = bundle;
+const currentUser = { id:"test", name:'Jo "Lee" & Co.' };
+const date = "2025-01-01T00:00:00.000Z";
+function setup(options = {}) {
+  let next = 0;
+  return createDiscussions({ currentUser, ids: kind => kind + ++next, clock: () => date, ...options });
+}
+
+test("build and source expose the same API without DOM globals or imports", async () => {
+  const code = await readFile(new URL("../dist/embedded-discussions.mjs",import.meta.url),"utf8");
+  assert.doesNotMatch(code,/^\s*import\b|\bimport\s*\(/m);
+  assert.deepEqual(Object.keys(bundle).sort(),Object.keys(source).sort());
+  assert.equal(source.createDiscussions().topic().title,"Discussion");
+});
+
+test("chronological order, nonadjacent selection, ties, atomic reparenting and round trip", () => {
+  const app = setup();
+  for (const id of "bcda") app.send({ id, text:id, createdAt:id === "a" ? "2024-01-01" : date });
+  assert.deepEqual(app.topic().messageIds,["a","b","c","d"]);
+  const original = app.message("b");
+  app.select("d");
+  app.select("b");
+  const events = [];
+  app.on("*",event => events.push(event));
+  const child = app.createTopic("Subtopic");
+  const root = app.topic("root");
+  const pointer = app.message(root.messageIds[1]);
+  assert.ok(pointer instanceof TopicMessage);
+  assert.equal(pointer.createdAt,original.createdAt);
+  assert.equal(pointer.topicId,child.id);
+  assert.deepEqual(root.messageIds,["a",pointer.id,"c"]);
+  assert.deepEqual(child.messageIds,["b","d"]);
+  assert.equal(app.message("b"),original);
+  assert.deepEqual(events.map(e=>e.type),["onTopicCreate","onTopicOpen","onThreadOpen"]);
+  assert.equal(new Set(events.map(e=>e.state.revision)).size,1);
+  assert.equal(events[0].state.topicId,child.id);
+  app.back();
+  const wrapper = app.createTopic("Group",[pointer.id,"c"]);
+  assert.equal(app.topic(child.id).parentId,wrapper.id);
+  app.openTopic(child.id);
+  assert.deepEqual(app.getState().path,["root",wrapper.id,child.id]);
+  app.edit("b","New");
+  const data = JSON.parse(JSON.stringify(app.storage.exportData()));
+  const restored = setup({ storage:new InMemoryStorageAdapter(data) });
+  restored.openTopic(child.id);
+  assert.deepEqual(restored.getState().path,app.getState().path);
+  assert.equal(restored.message("b").text,"New");
+  assert.deepEqual(JSON.parse(messageMetadata(restored.message("b"))).updateHistory,[date]);
+  assert.equal(restored.message("b").author.name,currentUser.name);
+});
+
+test("refused commands and failed commits leave data, selection and events alone", () => {
+  const app = setup();
+  app.send({id:"a",text:"ok"});
+  app.select("a");
+  let count = 0;
+  app.on("*", () => count++);
+  const before = app.getState();
+  for (const ids of [[],["a","a"],["x"]]) assert.throws(()=>app.createTopic("Topic",ids));
+  assert.throws(()=>app.createTopic(" "));
+  assert.throws(()=>app.send({id:"a", text:"no"}));
+  assert.throws(()=>app.send({createdAt:"invalid",text:"no"}));
+  assert.throws(()=>app.storage.commit({revision:-1}));
+  app.storage.commit = () => { throw new Error("Write failed"); };
+  assert.throws(()=>app.createTopic("ok"),/Write failed/);
+  assert.deepEqual(app.getState(),before);
+  assert.equal(count,0);
+});
+
+test("widget data is detached, editable and immutable, with chronological history", () => {
+  const app = setup();
+  const data = { series:[1,2] };
+  const row = app.send({widget:"chart", html:"<strong>Chart</strong>",data});
+  assert.ok(row instanceof Message);
+  data.series.push(3);
+  assert.deepEqual(row.data.series,[1,2]);
+  assert.throws(()=>row.data.series.push(4));
+  app.edit(row.id,{data:{series:[4]}});
+  app.react(row.id);
+  assert.equal(app.message(row.id).updateHistory.length,1);
+  assert.equal(app.message(row.id).reactions[0].userIds[0],"test");
+  app.react(row.id);
+  assert.equal(app.message(row.id).reactions.length,0);
+  app.remove(row.id);
+  assert.throws(()=>app.message(row.id));
+});
+
+test("instance-local commands, nested events, error isolation, unsubscribe and disposal", () => {
+  const errors=[], snapshots=[], seen=[];
+  const app=setup({onError:e=>errors.push(e)});
+  const stop=app.subscribe(s=>snapshots.push(s));
+  app.on("onMessageCreate",()=>{ throw new Error("listener"); });
+  app.on("onMessageCreate",e=>app.react(e.detail.message.id));
+  const off=app.on("*",e=>seen.push(e.type));
+  app.send("hello");
+  assert.deepEqual(seen,["onMessageCreate","onReactionToggle"]);
+  assert.equal(errors.length,1);
+  assert.deepEqual(snapshots.map(s=>s.revision),[0,1,2]);
+  off(); stop();
+  let disposed=0;
+  app.use(api=>{
+    const remove=api.registerWidget("plot",()=>{});
+    api.registerCommand("post",a=>a.send("post"));
+    return ()=>{remove();disposed++;};
+  });
+  app.run("post");
+  assert.throws(()=>app.registerWidget("plot",()=>{}));
+  assert.throws(()=>setup().run("post"));
+  app.destroy(); app.destroy();
+  assert.equal(disposed,1);
+  assert.throws(()=>app.send("late"));
+  assert.equal(seen.length,2);
+});
+
+test("review event hooks and broadcasts work with injected adapters",async()=>{
+  const events=[];
+  const app=setup({hooks:{onChange:e=>events.push(e.type)},extensions:[reviewTools({
+    audio:{start(){},cancel(){},stop:()=>({durationMs:5,segments:[{id:"s",speakerId:"u",text:"note"}]})},
+    attachment:file=>({text:file.name})
+  })]});
+  const first=app.send("hello");
+  app.createTopic("Review",[first.id]);
+  app.send({text:"copy",alsoSendToChannel:true});
+  assert.equal(app.topic("root").messageIds.length,2);
+  await app.run("attach",{name:"photo"});
+  await app.run("startRecording");
+  const row=await app.run("stopRecording");
+  app.run("renameSpeaker",row.id,"u","Jo");
+  app.run("selectSegment",row.id,"s");
+  app.run("selectAnchor",{frame:3},row.id);
+  app.toggleResolved();
+  app.back();
+  for(const name of ["onReplyCreate","onBroadcastCreate","onRecordingStart","onRecordingStop",
+    "onDiarizationComplete","onSpeakerRename","onSegmentClick","onThreadResolve","onAnchorSelect",
+    "onAttachmentAdd","onThreadOpen","onThreadClose"]) assert.ok(events.includes(name),name);
+});
+
+test("invalid snapshots cannot introduce cycles or orphan messages",()=>{
+  const row={id:"x",type:"TopicMessage",topicId:"root",author:currentUser,createdAt:date};
+  assert.throws(()=>new InMemoryStorageAdapter({messages:[row]}),/hierarchy/);
+  assert.throws(()=>new InMemoryStorageAdapter({messages:[row],topics:[{id:"root",title:"Root"}]}),/Detached/);
+});
+
+test("10,000 messages, sparse pushdown and live preview record identity",()=>{
+  const messages=Array.from({length:10000},(_,i)=>({id:String(i),author:currentUser,text:"message",createdAt:date}));
+  const app=setup({seed:{messages}});
+  const unchanged=app.message("99");
+  const sub=app.createTopic("Sparse",["9999","12","501"]);
+  assert.deepEqual(sub.messageIds,["12","501","9999"]);
+  assert.equal(app.topic("root").messageIds.length,9998);
+  assert.equal(app.message("99"),unchanged);
+});
+
+test("cyclic data and failed asynchronous commands are rejected before success events",async()=>{
+  const app=setup();
+  const data = {};
+  data.self=data;
+  assert.throws(()=>app.send({widget:"demo",data}),/Cyclic/);
+  app.registerCommand("fail",async()=>{throw new Error("failed");});
+  let count=0;
+  app.on("onChange",()=>count++);
+  await assert.rejects(app.run("fail"),/failed/);
+  assert.equal(count,0);
+  app.send("ok");
+  assert.equal(count,1);
+});

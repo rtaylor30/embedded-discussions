@@ -1,0 +1,13 @@
+{
+  "name": "embedded-discussions",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./dist/embedded-discussions.mjs",
+  "files": ["dist/embedded-discussions.mjs"],
+  "sideEffects": false,
+  "scripts": {
+    "start": "node tests/serve.mjs",
+    "build": "node build.mjs",
+    "test": "node build.mjs && node --test tests/*.test.mjs"
+  }
+}
